@@ -7,8 +7,10 @@
 //
 //   IF/ID  : fetched instruction + PC + PC+4
 //   ID/EX  : decoded control + register-file outputs + immediate + addresses
-//   EX/MEM : ALU result + store data + destination + control
-//   MEM/WB : loaded data + ALU result + destination + control
+//            + funct3 (branch compare in EX, load/store size in MEM)
+//   EX/MEM : ALU result + store data + destination + control + funct3 + imm
+//            (imm reaches WB so LUI can write it back)
+//   MEM/WB : loaded data + ALU result + destination + control + imm
 //
 // Every register has the same control discipline:
 //   rst   (synchronous, active high) : outputs return to the bubble value
@@ -72,6 +74,8 @@ module id_ex_reg (
     input  wire        jump_in,
     input  wire [1:0]  result_src_in,
     input  wire [3:0]  alu_ctrl_in,
+    input  wire [2:0]  funct3_in, // carried to EX (branch compare) and
+                                  // on to MEM (load/store size in data_mem)
     // datapath values
     input  wire [31:0] read_data1_in,
     input  wire [31:0] read_data2_in,
@@ -90,6 +94,7 @@ module id_ex_reg (
     output reg         jump_out,
     output reg  [1:0]  result_src_out,
     output reg  [3:0]  alu_ctrl_out,
+    output reg  [2:0]  funct3_out,
     output reg  [31:0] read_data1_out,
     output reg  [31:0] read_data2_out,
     output reg  [31:0] imm_out,
@@ -110,6 +115,7 @@ module id_ex_reg (
             jump_out       <= 1'b0;
             result_src_out <= 2'b00;
             alu_ctrl_out   <= 4'b0000;
+            funct3_out     <= 3'b000;
             read_data1_out <= 32'd0;
             read_data2_out <= 32'd0;
             imm_out        <= 32'd0;
@@ -128,6 +134,7 @@ module id_ex_reg (
             jump_out       <= jump_in;
             result_src_out <= result_src_in;
             alu_ctrl_out   <= alu_ctrl_in;
+            funct3_out     <= funct3_in;
             read_data1_out <= read_data1_in;
             read_data2_out <= read_data2_in;
             imm_out        <= imm_in;
@@ -152,6 +159,8 @@ module ex_mem_reg (
     input  wire [1:0]  result_src_in,
     input  wire [31:0] alu_result_in,
     input  wire [31:0] write_data_in, // store data (rs2 value)
+    input  wire [2:0]  funct3_in,    // to MEM: load/store size in data_mem
+    input  wire [31:0] imm_in,       // to WB: LUI writes back the immediate
     input  wire [4:0]  rd_in,
     input  wire [31:0] pc_plus4_in,
     output reg         reg_write_out,
@@ -160,6 +169,8 @@ module ex_mem_reg (
     output reg  [1:0]  result_src_out,
     output reg  [31:0] alu_result_out,
     output reg  [31:0] write_data_out,
+    output reg  [2:0]  funct3_out,
+    output reg  [31:0] imm_out,
     output reg  [4:0]  rd_out,
     output reg  [31:0] pc_plus4_out
 );
@@ -171,6 +182,8 @@ module ex_mem_reg (
             result_src_out <= 2'b00;
             alu_result_out <= 32'd0;
             write_data_out <= 32'd0;
+            funct3_out     <= 3'b000;
+            imm_out        <= 32'd0;
             rd_out         <= 5'd0;
             pc_plus4_out   <= 32'd0;
         end else if (!stall) begin
@@ -180,6 +193,8 @@ module ex_mem_reg (
             result_src_out <= result_src_in;
             alu_result_out <= alu_result_in;
             write_data_out <= write_data_in;
+            funct3_out     <= funct3_in;
+            imm_out        <= imm_in;
             rd_out         <= rd_in;
             pc_plus4_out   <= pc_plus4_in;
         end
@@ -196,12 +211,14 @@ module mem_wb_reg (
     input  wire [1:0]  result_src_in,
     input  wire [31:0] read_data_in,  // data loaded from memory
     input  wire [31:0] alu_result_in,
+    input  wire [31:0] imm_in,        // LUI writes back the immediate
     input  wire [4:0]  rd_in,
     input  wire [31:0] pc_plus4_in,
     output reg         reg_write_out,
     output reg  [1:0]  result_src_out,
     output reg  [31:0] read_data_out,
     output reg  [31:0] alu_result_out,
+    output reg  [31:0] imm_out,
     output reg  [4:0]  rd_out,
     output reg  [31:0] pc_plus4_out
 );
@@ -211,6 +228,7 @@ module mem_wb_reg (
             result_src_out <= 2'b00;
             read_data_out  <= 32'd0;
             alu_result_out <= 32'd0;
+            imm_out        <= 32'd0;
             rd_out         <= 5'd0;
             pc_plus4_out   <= 32'd0;
         end else if (!stall) begin
@@ -218,6 +236,7 @@ module mem_wb_reg (
             result_src_out <= result_src_in;
             read_data_out  <= read_data_in;
             alu_result_out <= alu_result_in;
+            imm_out        <= imm_in;
             rd_out         <= rd_in;
             pc_plus4_out   <= pc_plus4_in;
         end
