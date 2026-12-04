@@ -52,17 +52,25 @@ module cpu_pipelined_tb;
     reg reached_hazard = 0;
 
     // ---- pipelined CPUs under test -----------------------------------------
+    wire [31:0] arith_hits, arith_misses;
+    wire [31:0] branch_hits, branch_misses;
+    wire [31:0] lui_hits, lui_misses;
+    wire [31:0] hazard_hits, hazard_misses;
     riscv_cpu_pipelined #(.HEX_FILE("tb/prog_arith.hex")) pipe_arith (
-        .clk(clk), .rst(rst)
+        .clk(clk), .rst(rst),
+        .icache_hits(arith_hits), .icache_misses(arith_misses)
     );
     riscv_cpu_pipelined #(.HEX_FILE("tb/prog_branch.hex")) pipe_branch (
-        .clk(clk), .rst(rst)
+        .clk(clk), .rst(rst),
+        .icache_hits(branch_hits), .icache_misses(branch_misses)
     );
     riscv_cpu_pipelined #(.HEX_FILE("tb/prog_lui.hex")) pipe_lui (
-        .clk(clk), .rst(rst)
+        .clk(clk), .rst(rst),
+        .icache_hits(lui_hits), .icache_misses(lui_misses)
     );
     riscv_cpu_pipelined #(.HEX_FILE("tb/prog_hazard.hex")) pipe_hazard (
-        .clk(clk), .rst(rst)
+        .clk(clk), .rst(rst),
+        .icache_hits(hazard_hits), .icache_misses(hazard_misses)
     );
 
     // ---- single-cycle golden models (same programs) -------------------------
@@ -237,6 +245,38 @@ module cpu_pipelined_tb;
         // is harmless).
         repeat (8) @(posedge clk);
         #1;
+
+        // ---- I-cache counters ------------------------------------------------
+        // Every program must have missed at least once (the refill path
+        // was exercised), and prog_branch — whose 3-instruction loop
+        // runs 5 times — must hit more than it misses. The counters
+        // also count the re-presentation after each miss and the
+        // `jal x0, end` loop the CPUs sit in while the others finish,
+        // so the rates are a whole-run measure, not a per-pass one.
+        $display("--- I-cache counters (whole run) ---");
+        $display("arith  : hits=%0d misses=%0d", arith_hits, arith_misses);
+        $display("branch : hits=%0d misses=%0d", branch_hits, branch_misses);
+        $display("lui    : hits=%0d misses=%0d", lui_hits, lui_misses);
+        $display("hazard : hits=%0d misses=%0d", hazard_hits, hazard_misses);
+        total = total + 1;
+        if (arith_misses == 0 || branch_misses == 0 ||
+            lui_misses == 0 || hazard_misses == 0) begin
+            errors = errors + 1;
+            $display("FAIL icache: a program never missed (refill path not exercised)");
+        end else begin
+            $display("PASS icache: every program missed at least once");
+        end
+        total = total + 1;
+        if (branch_hits * 2 <= branch_hits + branch_misses) begin
+            errors = errors + 1;
+            $display("FAIL icache: branch hit rate %0d%% (hits=%0d, misses=%0d), expected above 50%%",
+                     (100 * branch_hits) / (branch_hits + branch_misses),
+                     branch_hits, branch_misses);
+        end else begin
+            $display("PASS icache: branch hit rate %0d%% (hits=%0d, misses=%0d)",
+                     (100 * branch_hits) / (branch_hits + branch_misses),
+                     branch_hits, branch_misses);
+        end
 
         // ---- prog_arith: same expectations as tb/cpu_arith_tb.v ------------
         $display("--- prog_arith ---");
