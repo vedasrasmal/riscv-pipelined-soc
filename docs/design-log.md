@@ -3,6 +3,53 @@
 Every non-obvious choice in this build, with its reasoning, so a reader
 sees thinking, not copying. Newest entries first.
 
+## Day 3 — direct-mapped instruction cache (4 Dec 2026)
+
+- **64 lines x 1 word = 256 bytes.** The whole instruction memory is
+  only 1 KiB, so a 256-byte cache still covers a quarter of it, and the
+  tag logic stays trivial (2 bits: index `addr[7:2]`, tag `addr[9:8]`).
+  A bigger cache would add tag bits without adding coverage that the
+  test programs could show.
+- **A miss costs exactly one bubble, and the penalty is modelled, not
+  measured.** `instr_mem` is combinational in simulation, so a refill
+  costs nothing in memory timing. On a miss the refill instruction is
+  driven out the same cycle (the fetch is never wrong, only slow),
+  the line is written at the clock edge, and the pipe stalls one cycle
+  — the same shape as the load-use stall, reusing its signals: the PC
+  and IF/ID hold, ID/EX takes a bubble, and the re-fetch next cycle
+  hits. Do not claim the stall measures real memory latency.
+- **The I-cache comes before the D-cache.** Every instruction fetches;
+  loads and stores are rarer in the test programs, so this is the
+  first place a hit rate shows up. Measured on the whole CPU run:
+  branch 61% (57 hits / 35 misses), arith 60/32, lui 71/21, hazard
+  67/25. The standalone cache test shows 63% over 33 presentations
+  (21 hits / 12 misses), including a loop's second pass at 8/8 hits.
+- **A miss on the instruction behind a JAL must not kill the JAL.**
+  Found by the differential test, not by reasoning: with the first
+  wiring, `flush_id_ex = ex_taken || stall` turned
+  `jal x12, skip7` into a bubble whenever its following fetch missed,
+  so x12 stayed 0 instead of the return address (the only failure in
+  the run: 1230/1232). The JAL survives a flush of IF/ID only because
+  ID/EX latches it on the same clock edge — and the stall was blocking
+  that latch. The fix is `flush_id_ex = ex_taken || (stall &&
+  !flush_if_id)`: a stall bubbles ID/EX only while the ID instruction
+  is being held in ID; when IF/ID is flushing, the jump/branch logic
+  has already decided the ID instruction's fate. A load-use stall can
+  never coincide with a JAL in ID (the hazard check is gated on
+  registers the ID instruction reads, and a JAL reads none), which is
+  why this only showed up once the cache added a stall that fires
+  regardless of the ID instruction.
+- **Counters count fetch presentations, not distinct instructions.**
+  Every cycle the CPU presents an address counts once — including the
+  re-presentation after a miss and re-presentations during a load-use
+  stall — so `hits + misses` equals the number of presentations. A
+  first fetch therefore contributes one miss and one hit (miss, then
+  the re-fetch hits); a repeat fetch contributes one hit.
+- **A flush never corrupts the cache.** A taken branch or jump may
+  refill a line for an address that never executes (the fall-through
+  fetch); the line is a real program address, so caching it is
+  harmless, and the counters count it like any other presentation.
+
 ## Day 2 — pipelined datapath + forwarding + hazard unit (3 Dec 2026)
 
 - **Branch in EX, JAL in ID.** A branch needs its operands, so it can
