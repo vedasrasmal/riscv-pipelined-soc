@@ -16,19 +16,24 @@ the pipeline is built from.
 | Single-cycle baseline (alu, control unit, regfile, memories, top CPU) | Done — copied unchanged from the verified CPU |
 | Pipeline registers (IF/ID, ID/EX, EX/MEM, MEM/WB) | Done — 21/21 checks pass |
 | Pipelined datapath (split + forwarding + hazard unit) | Done — 4 programs + differential vs single-cycle CPU, see below |
-| Direct-mapped I-cache and D-cache | Planned |
+| Direct-mapped I-cache (64 lines x 1 word, 256 B, hit/miss counters) | Done — miss costs one bubble, loop hit rate measured, see below |
+| Direct-mapped D-cache | Planned |
 | 4x4 matrix-multiply accelerator (memory-mapped) | Planned |
 | UART TX + SPI master, SoC top level | Planned |
 | End-to-end demo: tiny MLP inference on the accelerator | Planned |
 
 ## What is in this repo
 
-- `rtl/` — Verilog sources. `riscv_cpu_pipelined.v` and
+- `rtl/` — Verilog sources. `icache.v` is the Day 3 work (direct-mapped
+  I-cache, 64 lines x 1 word); `riscv_cpu_pipelined.v` and
   `hazard_forwarding.v` are the Day 2 work; `pipeline_regs.v` is Day 1;
   the other seven files are the verified single-cycle baseline.
 - `tb/` — self-checking testbenches, plus the assembler (`asm.py`) and
   the four test programs (`.asm` + `.hex`). Every check prints PASS
   or FAIL, and the run ends non-zero (`$fatal`) if anything fails.
+  `tb/icache_tb.v` tests the cache on its own: first fetch misses,
+  re-fetch hits, tag eviction (word 0 vs word 64), loop hit rate,
+  and reset clearing the cache.
 - `docs/design-log.md` — the reasoning behind every non-obvious
   choice (branch in EX, JAL in ID, WB->ID forwarding, load-use stall).
 - `sim/` — simulation outputs (ignored by git).
@@ -42,16 +47,25 @@ Needs Icarus Verilog 12.0.
 iverilog -o sim/pipeline_regs_tb.vvp rtl/pipeline_regs.v tb/pipeline_regs_tb.v
 vvp sim/pipeline_regs_tb.vvp
 
+# I-cache only (standalone: miss/hit, tag eviction, loop hit rate, reset)
+iverilog -o sim/icache_tb.vvp rtl/icache.v rtl/instr_mem.v tb/icache_tb.v
+vvp sim/icache_tb.vvp
+
 # Full pipelined CPU: 4 programs, each checked against the expected
 # values AND against the single-cycle CPU (differential, full register
-# file + full data memory — 1,230 checks in total)
+# file + full data memory — 1,232 checks in total, including the two
+# I-cache counter checks)
 iverilog -o sim/cpu_pipelined_tb.vvp rtl/*.v tb/cpu_pipelined_tb.v
 vvp sim/cpu_pipelined_tb.vvp
 ```
 
-Expected: `PIPELINE REGS TEST SUMMARY: 21/21 passed` and
-`PIPELINED CPU TEST SUMMARY: 1230/1230 passed`, both ending in
-`ALL TESTS PASSED`.
+Expected: the I-cache test prints a 63% hit rate (21 hits / 12 misses
+over 33 fetch presentations before its reset check) and ends in
+`ALL TESTS PASSED`; `PIPELINE REGS TEST SUMMARY: 21/21 passed` and
+`PIPELINED CPU TEST SUMMARY: 1232/1232 passed`, both ending in
+`ALL TESTS PASSED`. The CPU run also prints the
+I-cache counters per program; prog_branch must show a hit rate above
+50% (its 3-instruction loop runs 5 times; measured 61%).
 
 ## Design notes
 
