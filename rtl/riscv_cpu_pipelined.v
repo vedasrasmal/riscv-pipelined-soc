@@ -6,8 +6,11 @@
 // (Harris & Harris structure). The single-cycle top is kept untouched as
 // the reference / golden model for differential verification.
 //
-//   IF  : fetch from instruction memory (PC is the only sequential state
-//         in this top level; the stage registers hold the rest).
+//   IF  : fetch through the direct-mapped I-cache (rtl/icache.v). A
+//         miss refills from instruction memory the same cycle and
+//         stalls the pipe one cycle; the re-fetch then hits. The PC is
+//         the only sequential state in this top level; the stage
+//         registers hold the rest.
 //   ID  : decode, register-file read, immediate generation. JAL is
 //         resolved HERE (its target needs no register), so a JAL costs
 //         one flush of IF/ID only, not two.
@@ -46,8 +49,10 @@
 module riscv_cpu_pipelined #(
     parameter HEX_FILE = "tb/prog_arith.hex" // program to run
 ) (
-    input  wire clk,
-    input  wire rst  // synchronous reset, active high (PC -> 0)
+    input  wire        clk,
+    input  wire        rst,  // synchronous reset, active high (PC -> 0)
+    output wire [31:0] icache_hits,   // I-cache hit count (fetch presentations)
+    output wire [31:0] icache_misses  // I-cache miss count (fetch presentations)
 );
 
     // ---- program counter ---------------------------------------------------
@@ -55,20 +60,57 @@ module riscv_cpu_pipelined #(
     wire [31:0] pc_plus4 = pc + 32'd4;
 
     // ---- instruction fetch -------------------------------------------------
-    wire [31:0] if_instr;
+    // The cache sits between the PC and the IF/ID register, replacing the
+    // direct instr_mem connection. A miss refills from instr_mem the same
+    // cycle and stalls the pipe one cycle (see `stall` below); the
+    // re-fetch the next cycle hits, so the fetched instruction is never
+    // wrong, only one cycle late.
+    wire [31:0] imem_instr;
     instr_mem #(.HEX_FILE(HEX_FILE)) u_imem (
         .addr(pc),
-        .instr(if_instr)
+        .instr(imem_instr)
+    );
+
+    wire        icache_hit, icache_miss;
+    wire [31:0] if_instr;
+    icache u_icache (
+        .clk(clk),
+        .rst(rst),
+        .addr(pc),
+        .refill_instr(imem_instr),
+        .instr(if_instr),
+        .hit(icache_hit),
+        .miss(icache_miss),
+        .hits(icache_hits),
+        .misses(icache_misses)
     );
 
     // ---- pipeline control signals (computed below, used by the regs) ------
-    wire        stall;        // load-use stall (hazard unit)
+    wire        load_use_stall; // load-use stall (hazard unit)
+    // A cache miss stalls the pipe exactly like a load-use stall: the PC
+    // and IF/ID hold, and ID/EX takes a bubble. The miss resolves in one
+    // cycle (the refill lands at the next clock edge), so the stall can
+    // never stick: the same address hits on the re-fetch.
+    wire        stall = load_use_stall || icache_miss;
     wire        ex_taken;     // taken branch or JALR in EX
     wire        id_jal;       // JAL in ID (resolved in ID)
     wire [31:0] ex_target;    // branch / JALR target from EX
     wire [31:0] jal_target;   // JAL target from ID
     wire        flush_if_id = ex_taken || id_jal;
-    wire        flush_id_ex = ex_taken || stall;
+    // A stall bubbles ID/EX only while the ID instruction is being held
+    // in ID (IF/ID stalling). When IF/ID is flushing instead — a JAL in
+    // ID, or a taken branch in EX — the ID instruction's fate is already
+    // decided by the jump/branch: a JAL must still advance to EX (it is
+    // the instruction that writes the return address), and a wrong-path
+    // instruction dies through ex_taken. Gating the stall term on
+    // !flush_if_id is what saves the JAL: an I-cache miss on the
+    // instruction behind a JAL must not turn the JAL itself into a
+    // bubble. (A load-use stall can never coincide with a JAL in ID —
+    // the hazard check is gated on registers the ID instruction reads,
+    // and a JAL reads none — but a cache miss can, and did: without
+    // this gate, prog_branch's `jal x12, skip7` was lost and x12 stayed
+    // 0 instead of the return address.)
+    wire        flush_id_ex = ex_taken || (stall && !flush_if_id);
     wire [31:0] pc_next = ex_taken ? ex_target :
                           id_jal   ? jal_target :
                           stall    ? pc :
@@ -202,7 +244,7 @@ module riscv_cpu_pipelined #(
         .rs1_id(id_rs1),
         .uses_rs2_id(id_uses_rs2),
         .rs2_id(id_rs2),
-        .stall(stall)
+        .stall(load_use_stall)
     );
 
     // ---- EX/MEM and MEM/WB registers (declared here: EX forwarding needs
