@@ -3,6 +3,78 @@
 Every non-obvious choice in this build, with its reasoning, so a reader
 sees thinking, not copying. Newest entries first.
 
+## Day 4 — direct-mapped data cache (5 Dec 2026)
+
+- **64 lines x 1 word = 256 bytes, same as the I-cache.** The whole
+  data memory is only 1 KiB, so a 256-byte cache still covers a quarter
+  of it and the tag logic stays trivial (index `addr[7:2]`, tag
+  `addr[9:8]`). The D-cache comes second because loads and stores are
+  rarer than fetches in the test programs — so this is the second place
+  a hit rate shows up. Measured on the whole CPU run (loads only):
+  arith 9 hits / 5 misses (14 presentations), hazard 2/1, branch and
+  lui 0/0 (they do no loads). The standalone cache test shows a loop's
+  second pass at 8/8 hits (100%) and 59% overall (26/44).
+- **Write-through, no-write-allocate — chosen so data_mem stays
+  authoritative.** Every store writes through to `data_mem` the same
+  cycle, as before; if the line is already cached, only the addressed
+  bytes of the cached word are updated (read-modify-write merge, by
+  funct3 and byte offset); if it is not cached, the cache is left
+  alone. That keeps the differential check working with no cache
+  flush: the full data memory can still be compared against the
+  single-cycle CPU at any moment. A write-back cache would need dirty
+  bits, eviction write-backs and a flush before the compare — out of
+  scope for one day, and a named v2 if ever wanted.
+- **A MEM miss stalls four registers, not one — and that is the main
+  new logic.** An I-cache miss stalls IF only (PC holds, ID/EX takes
+  a bubble) because the fetch is re-done. A D-cache load miss happens
+  in MEM, one stage later: the load's data is due in WB next cycle,
+  so the miss must freeze PC, IF/ID, ID/EX and EX/MEM for one cycle
+  and bubble MEM/WB — otherwise the load would write back a wrong
+  (zero) value. And ID/EX must HOLD, not flush: the instruction in EX
+  has nowhere to go while EX/MEM is holding the load, so a flush
+  would lose it. That is the difference from the load-use / I-cache
+  stall, where the EX instruction advances to MEM on the same clock
+  edge the bubble enters EX.
+- **The stall also defers every redirect/flush decision one cycle.**
+  `dcache_stall` has top priority in `pc_next`, and both register
+  flushes are gated off while it is high. The instructions are still
+  in place, so a taken branch or JAL re-fires next cycle, in sync
+  with its flush. Without the deferral, the PC would jump a cycle
+  early and the flush would discard the target instruction — and a
+  JAL held in ID would be lost when IF/ID flushes while ID/EX is
+  stalled. A load-use stall coinciding with a MEM miss is the sharpest
+  form of this: the flush is suppressed and the EX instruction is
+  held, and the ordinary load-use stall proceeds the next cycle.
+  The four repo programs never actually produce that coincidence (a
+  single load's use-stall and its MEM miss are one cycle apart, and
+  cold I-cache fetches put a bubble between consecutive loads), so it
+  was verified with a scratch loop probe instead: the loop warms the
+  I-cache and advances the base register, so the second iteration's
+  loads flow adjacently onto a cold D-cache line — the load-use stall
+  and the D-cache stall coincided for exactly 1 cycle, and the full
+  register file + data memory still matched the golden model
+  (290/290). The probe is scratch, not in the repo.
+- **Counters count loads only.** Stores are write-through and always
+  complete the same cycle, so counting them would inflate the hit
+  rate. `hits + misses` equals the number of load presentations (a
+  load that misses is presented twice: one miss, then the
+  re-presentation hits). Both counters start at 0 after reset.
+- **Load size/extension lives in the cache module, duplicating
+  data_mem's table on purpose.** The cache stores whole words, but
+  loads need byte/halfword extension by funct3 — so the extension is
+  done inside `dcache.v`, mirroring `data_mem.v`'s case table, and the
+  CPU wiring is unchanged: the cache output is the already-extended
+  load value, exactly as `dmem_read_data` was. The duplication is
+  deliberate and testable in one place, not a copy that drifted.
+- **The refill needs data_mem's raw word, so data_mem gained a
+  `read_word` output.** The extended `read_data` cannot give the
+  whole word back, and the refill must fill the entire line. The new
+  port is one wire plus one assign; the single-cycle CPU leaves it
+  unconnected, so the golden model is untouched.
+- **Phase 3 (caches) is done.** I-cache (Day 3) and D-cache (Day 4)
+  are both in, both measured. Phase 4 (accelerator — custom matmul
+  instruction) is next.
+
 ## Day 3 — direct-mapped instruction cache (4 Dec 2026)
 
 - **64 lines x 1 word = 256 bytes.** The whole instruction memory is
