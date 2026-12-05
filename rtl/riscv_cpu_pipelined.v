@@ -17,7 +17,11 @@
 //   EX  : ALU with forwarding, branch compare. Branches and JALR are
 //         resolved here; a taken branch/JALR flushes IF/ID and ID/EX
 //         (two instructions) and redirects the PC.
-//   MEM : data memory access (loads/stores, size from funct3).
+//   MEM : data memory access through the direct-mapped D-cache
+//         (loads/stores, size from funct3). A load miss stalls the
+//         pipe one cycle — PC, IF/ID, ID/EX and EX/MEM hold, MEM/WB
+//         takes a bubble — and the re-presentation next cycle hits.
+//         Stores are write-through and never stall.
 //   WB  : write-back mux (ALU result / loaded data / PC+4 / immediate).
 //
 // Hazard handling (see rtl/hazard_forwarding.v):
@@ -52,7 +56,9 @@ module riscv_cpu_pipelined #(
     input  wire        clk,
     input  wire        rst,  // synchronous reset, active high (PC -> 0)
     output wire [31:0] icache_hits,   // I-cache hit count (fetch presentations)
-    output wire [31:0] icache_misses  // I-cache miss count (fetch presentations)
+    output wire [31:0] icache_misses, // I-cache miss count (fetch presentations)
+    output wire [31:0] dcache_hits,   // D-cache hit count (load presentations)
+    output wire [31:0] dcache_misses  // D-cache miss count (load presentations)
 );
 
     // ---- program counter ---------------------------------------------------
@@ -87,11 +93,33 @@ module riscv_cpu_pipelined #(
 
     // ---- pipeline control signals (computed below, used by the regs) ------
     wire        load_use_stall; // load-use stall (hazard unit)
-    // A cache miss stalls the pipe exactly like a load-use stall: the PC
-    // and IF/ID hold, and ID/EX takes a bubble. The miss resolves in one
-    // cycle (the refill lands at the next clock edge), so the stall can
-    // never stick: the same address hits on the re-fetch.
-    wire        stall = load_use_stall || icache_miss;
+    // An I-cache miss stalls the pipe exactly like a load-use stall:
+    // the PC and IF/ID hold, and ID/EX takes a bubble. The miss
+    // resolves in one cycle (the refill lands at the next clock edge),
+    // so the stall can never stick: the same address hits on the
+    // re-fetch.
+    wire        stall_front = load_use_stall || icache_miss;
+    // A D-cache load miss (MEM stage) is a WIDER stall than an I-cache
+    // miss, and it must not be folded into the same signal. The load's
+    // data is due in WB next cycle, so the miss freezes PC, IF/ID,
+    // ID/EX and EX/MEM for one cycle and bubbles MEM/WB — the load is
+    // re-presented next cycle and hits. ID/EX must HOLD here, not
+    // flush: the instruction in EX has nowhere to go while EX/MEM is
+    // holding the load, and a flush would lose it. That is the
+    // difference from the load-use / I-cache stall, where the EX
+    // instruction advances to MEM on the same clock edge the bubble
+    // enters EX.
+    // The stall also DEFERS every redirect/flush decision one cycle:
+    // dcache_stall has top priority in pc_next, and both register
+    // flushes are gated off while it is high. The instructions are
+    // still in place, so a taken branch or JAL re-fires next cycle, in
+    // sync with its flush. Without the deferral, the PC would jump a
+    // cycle early and the flush would discard the target instruction —
+    // and a JAL held in ID would be lost when IF/ID flushes while
+    // ID/EX is stalled.
+    wire        dcache_hit, dcache_miss;
+    wire        dcache_stall = dcache_miss;
+    wire        stall = stall_front || dcache_stall;
     wire        ex_taken;     // taken branch or JALR in EX
     wire        id_jal;       // JAL in ID (resolved in ID)
     wire [31:0] ex_target;    // branch / JALR target from EX
@@ -110,16 +138,24 @@ module riscv_cpu_pipelined #(
     // and a JAL reads none — but a cache miss can, and did: without
     // this gate, prog_branch's `jal x12, skip7` was lost and x12 stayed
     // 0 instead of the return address.)
-    wire        flush_id_ex = ex_taken || (stall && !flush_if_id);
-    wire [31:0] pc_next = ex_taken ? ex_target :
+    // A D-cache stall never reaches this formula as a flush: the
+    // ID/EX flush is gated off while dcache_stall is high (see the
+    // register below), so a load-use stall coinciding with a MEM miss
+    // holds the EX instruction instead of flushing it away.
+    wire        flush_id_ex = ex_taken || (stall_front && !flush_if_id);
+    wire [31:0] pc_next = dcache_stall ? pc :
+                          ex_taken ? ex_target :
                           id_jal   ? jal_target :
-                          stall    ? pc :
+                          stall_front ? pc :
                                      pc_plus4;
 
     // ---- IF/ID register ----------------------------------------------------
     wire [31:0] id_instr, id_pc, id_pc_plus4;
     if_id_reg u_if_id (
-        .clk(clk), .rst(rst), .stall(stall), .flush(flush_if_id),
+        .clk(clk), .rst(rst), .stall(stall),
+        .flush(flush_if_id && !dcache_stall), // a D-cache stall defers
+        // the flush one cycle: IF/ID must hold the ID instruction while
+        // the pipe is frozen (see the control-signals note above)
         .instr_in(if_instr), .pc_in(pc), .pc_plus4_in(pc_plus4),
         .instr_out(id_instr), .pc_out(id_pc), .pc_plus4_out(id_pc_plus4)
     );
@@ -215,7 +251,9 @@ module riscv_cpu_pipelined #(
     wire [4:0]  ex_rs1, ex_rs2, ex_rd;
 
     id_ex_reg u_id_ex (
-        .clk(clk), .rst(rst), .stall(1'b0), .flush(flush_id_ex),
+        .clk(clk), .rst(rst), .stall(dcache_stall),
+        .flush(flush_id_ex && !dcache_stall), // hold, don't flush, the
+        // EX instruction while a MEM load miss freezes the pipe
         .reg_write_in(id_reg_write), .mem_write_in(id_mem_write),
         .mem_read_in(id_mem_read), .alu_src_in(id_alu_src),
         .alu_a_pc_in(id_alu_a_pc), .branch_in(id_branch),
@@ -339,7 +377,8 @@ module riscv_cpu_pipelined #(
 
     // ---- EX/MEM register ---------------------------------------------------
     ex_mem_reg u_ex_mem (
-        .clk(clk), .rst(rst), .stall(1'b0), .flush(1'b0),
+        .clk(clk), .rst(rst), .stall(dcache_stall), .flush(1'b0),
+        // hold the missing load in MEM so it is re-presented next cycle
         .reg_write_in(ex_reg_write), .mem_write_in(ex_mem_write),
         .mem_read_in(ex_mem_read), .result_src_in(ex_result_src),
         .alu_result_in(alu_result), .write_data_in(ex_store_data),
@@ -352,8 +391,14 @@ module riscv_cpu_pipelined #(
         .rd_out(mem_rd), .pc_plus4_out(mem_pc_plus4)
     );
 
-    // ---- data memory (MEM stage) -------------------------------------------
-    wire [31:0] dmem_read_data;
+    // ---- data memory + D-cache (MEM stage) ---------------------------------
+    // The D-cache sits between EX/MEM and data_mem, replacing the direct
+    // u_dmem read connection. Stores still write through to data_mem
+    // directly (same cycle, as before); the cache only mediates the read
+    // path and merges a store into a cached line. data_mem's raw word
+    // (read_word) is the refill source — its extended read_data cannot
+    // give the whole word back, so that port is left unconnected here.
+    wire [31:0] dmem_raw_word;
     data_mem u_dmem (
         .clk(clk),
         .addr(mem_alu_result),
@@ -361,12 +406,31 @@ module riscv_cpu_pipelined #(
         .funct3(mem_funct3),
         .mem_write(mem_mem_write),
         .mem_read(mem_mem_read),
-        .read_data(dmem_read_data)
+        .read_word(dmem_raw_word)
+    );
+
+    wire [31:0] dmem_read_data;
+    dcache u_dcache (
+        .clk(clk),
+        .rst(rst),
+        .addr(mem_alu_result),
+        .write_data(mem_write_data),
+        .funct3(mem_funct3),
+        .mem_write(mem_mem_write),
+        .mem_read(mem_mem_read),
+        .refill_word(dmem_raw_word),
+        .read_data(dmem_read_data),
+        .hit(dcache_hit),
+        .miss(dcache_miss),
+        .hits(dcache_hits),
+        .misses(dcache_misses)
     );
 
     // ---- MEM/WB register ---------------------------------------------------
     mem_wb_reg u_mem_wb (
-        .clk(clk), .rst(rst), .stall(1'b0), .flush(1'b0),
+        .clk(clk), .rst(rst), .stall(1'b0), .flush(dcache_stall),
+        // bubble MEM/WB on a load miss: the load's data is not valid
+        // yet, and it must not write back a wrong value
         .reg_write_in(mem_reg_write), .result_src_in(mem_result_src),
         .read_data_in(dmem_read_data), .alu_result_in(mem_alu_result),
         .imm_in(mem_imm), .rd_in(mem_rd), .pc_plus4_in(mem_pc_plus4),
