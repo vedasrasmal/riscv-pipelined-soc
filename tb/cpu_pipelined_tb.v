@@ -56,21 +56,29 @@ module cpu_pipelined_tb;
     wire [31:0] branch_hits, branch_misses;
     wire [31:0] lui_hits, lui_misses;
     wire [31:0] hazard_hits, hazard_misses;
+    wire [31:0] arith_dhits, arith_dmisses;
+    wire [31:0] branch_dhits, branch_dmisses;
+    wire [31:0] lui_dhits, lui_dmisses;
+    wire [31:0] hazard_dhits, hazard_dmisses;
     riscv_cpu_pipelined #(.HEX_FILE("tb/prog_arith.hex")) pipe_arith (
         .clk(clk), .rst(rst),
-        .icache_hits(arith_hits), .icache_misses(arith_misses)
+        .icache_hits(arith_hits), .icache_misses(arith_misses),
+        .dcache_hits(arith_dhits), .dcache_misses(arith_dmisses)
     );
     riscv_cpu_pipelined #(.HEX_FILE("tb/prog_branch.hex")) pipe_branch (
         .clk(clk), .rst(rst),
-        .icache_hits(branch_hits), .icache_misses(branch_misses)
+        .icache_hits(branch_hits), .icache_misses(branch_misses),
+        .dcache_hits(branch_dhits), .dcache_misses(branch_dmisses)
     );
     riscv_cpu_pipelined #(.HEX_FILE("tb/prog_lui.hex")) pipe_lui (
         .clk(clk), .rst(rst),
-        .icache_hits(lui_hits), .icache_misses(lui_misses)
+        .icache_hits(lui_hits), .icache_misses(lui_misses),
+        .dcache_hits(lui_dhits), .dcache_misses(lui_dmisses)
     );
     riscv_cpu_pipelined #(.HEX_FILE("tb/prog_hazard.hex")) pipe_hazard (
         .clk(clk), .rst(rst),
-        .icache_hits(hazard_hits), .icache_misses(hazard_misses)
+        .icache_hits(hazard_hits), .icache_misses(hazard_misses),
+        .dcache_hits(hazard_dhits), .dcache_misses(hazard_dmisses)
     );
 
     // ---- single-cycle golden models (same programs) -------------------------
@@ -277,6 +285,14 @@ module cpu_pipelined_tb;
                      (100 * branch_hits) / (branch_hits + branch_misses),
                      branch_hits, branch_misses);
         end
+
+        // ---- D-cache counters (display only — loads only, so the
+        //      branch and lui programs, which do no loads, read 0/0) -----
+        $display("--- D-cache counters (whole run, loads only) ---");
+        $display("arith  : hits=%0d misses=%0d", arith_dhits, arith_dmisses);
+        $display("branch : hits=%0d misses=%0d", branch_dhits, branch_dmisses);
+        $display("lui    : hits=%0d misses=%0d", lui_dhits, lui_dmisses);
+        $display("hazard : hits=%0d misses=%0d", hazard_dhits, hazard_dmisses);
 
         // ---- prog_arith: same expectations as tb/cpu_arith_tb.v ------------
         $display("--- prog_arith ---");
