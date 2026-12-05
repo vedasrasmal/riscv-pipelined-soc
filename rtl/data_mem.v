@@ -48,7 +48,11 @@ module data_mem #(
     input  wire [2:0]  funct3,    // load/store size + signedness
     input  wire        mem_write, // 1 = store this cycle
     input  wire        mem_read,  // 1 = load this cycle (gates output)
-    output reg  [31:0] read_data  // loaded value, already extended
+    output reg  [31:0] read_data, // loaded value, already extended
+    output wire [31:0] read_word  // raw word at addr (ungated) — the
+                                  // D-cache's refill source: the cache
+                                  // needs the whole word, which the
+                                  // extended read_data cannot give back
 );
 
     reg [31:0] mem [0:DEPTH-1];
@@ -63,6 +67,9 @@ module data_mem #(
     wire [7:0]  word_index = addr[9:2];
     wire [1:0]  byte_off   = addr[1:0];
     wire [31:0] word       = mem[word_index];
+
+    // Raw word, ungated: the D-cache refills from this on a load miss.
+    assign read_word = word;
 
     // ---- combinational read, with size + sign/zero extension ------------
     always @(*) begin
