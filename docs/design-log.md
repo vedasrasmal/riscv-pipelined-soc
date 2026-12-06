@@ -3,6 +3,76 @@
 Every non-obvious choice in this build, with its reasoning, so a reader
 sees thinking, not copying. Newest entries first.
 
+## Day 5 — 4x4 int8 matrix-multiply accelerator, memory-mapped (6 Dec 2026)
+
+- **The accelerator is a standalone module first; the custom instruction
+  comes tomorrow.** `rtl/matmul_accel.v` is wired to nothing yet — no
+  CPU changes in this push, so the full-CPU test still runs 1232/1232
+  untouched. The custom matmul instruction (custom-0 opcode 0x0B)
+  lands with the decoder + assembler support as its own piece; bolting
+  it onto the same day would have hidden which half a failure came from.
+- **Register map, word accesses only.** CTRL/STATUS at 0x00 (write
+  bit 0 to start; read bit 0 = busy, bit 1 = done), A rows at
+  0x10–0x1C, B rows at 0x20–0x2C, C rows at 0x30–0x3C, one row per word,
+  byte j of the row in bits [8j+7:8j]. C is read-only (writes ignored);
+  unmapped offsets read 0. The driver must use SW/LW — byte/halfword
+  accesses are not decoded, and pretending otherwise would be a trap
+  for the Phase 6 driver. Only `addr[7:0]` is decoded: the SoC address
+  decoder (Phase 5) selects this module and passes the offset.
+- **16 parallel MACs, one k per cycle; start-to-done is 4 cycles,
+  measured.** Each cycle adds A[i][k] * B[k][j] for all 16 outputs at
+  once; after the k = 3 cycle the accumulators hold the exact sums and
+  the C rows are written. The 4-cycle latency is a modelled pipeline
+  depth, not a memory timing — the matrices are registers, so there is
+  no memory latency to measure. A single-cycle combinational compute
+  would have been simpler, but then busy/done — the handshake the CPU
+  driver will poll — would be meaningless, and a real MAC array takes
+  cycles. Four is the smallest honest depth for a 4-deep dot product.
+- **ReLU + saturation live in the unit, not in the CPU driver.** The
+  plan's frozen scope said "plus ReLU in the CPU-side driver program",
+  but this push puts it in the accelerator: C[i][j] =
+  min(max(sum, 0), 127), so the CPU reads finished activations
+  straight out of the C rows and the Phase 6 MLP driver is just
+  load–launch–poll–read. The cost is one small function in the
+  accelerator; the alternative would have made every driver program
+  re-implement clamping and risked one of them forgetting it.
+- **Matrices are snapshotted at launch.** A/B writes landing mid-run
+  go to the staged registers only; the running computation reads the
+  snapshot taken on the start edge. Without the snapshot, a write
+  landing in cycle k = 2 would mix old and new matrices in one result
+  with no way to tell from the outside. The snapshot also means the
+  CPU may stage the next pair while one runs — hand double-buffering,
+  for free.
+- **Matrices are flat 128-bit vectors, not byte arrays.** Byte n of a
+  matrix is bits [8n+7:8n] of one 128-bit register, so every byte is
+  reached with a plain variable part-select. A `reg signed [7:0]`
+  array would have leaned on signed-memory and memory part-select
+  behaviour that simulators disagree on; the flat vector has no such
+  corner. Accumulators are a plain 32-bit array holding two's
+  complement values — exact, since int8 x int8 fits in 16 bits and
+  four of them in 18, so the 32-bit sum can never overflow.
+- **One counter: `ops`, completed matmuls.** A hit/miss counter has no
+  meaning for a unit that always computes, and the latency is a fixed
+  4 cycles, not a distribution worth counting. `ops` is what the
+  driver and the Phase 6 demo actually need (how many matmuls ran).
+- **Verification: 32 cases against a Python golden model (245/245).**
+  `tb/gen_matmul_vectors.py` (stdlib only, fixed seed) writes 8
+  directed cases — identity (ReLU on B's negatives), zero matrix,
+  (-128)x(-128) saturating to 127, 127x(-128) going to ReLU 0,
+  127x127 saturating, 1x1 and (-1)x(-1) giving 4, 100x2 saturating —
+  plus 24 random full-range cases, each checked row-by-row in
+  `tb/matmul_accel_tb.v` against the independently written Python
+  model. The testbench also proves: a start written while busy is
+  ignored (ops rises by exactly 1), staged writes during a run do
+  not corrupt it, C rows are read-only, done clears on the next
+  start, unmapped offsets read 0, and reset clears the flags, the
+  counter and all three matrices. Measured: every case takes 4
+  cycles from start to done.
+- **Phase 4 is half done.** The accelerator module is in and measured.
+  Next: the custom matmul instruction (custom-0 opcode 0x0B) wiring
+  it to the CPU, then Phase 5 peripherals (UART/SPI — SPI is the
+  named scope cut if GATE prep squeezes).
+
 ## Day 4 — direct-mapped data cache (5 Dec 2026)
 
 - **64 lines x 1 word = 256 bytes, same as the I-cache.** The whole
