@@ -3,6 +3,95 @@
 Every non-obvious choice in this build, with its reasoning, so a reader
 sees thinking, not copying. Newest entries first.
 
+## Day 6 — custom matmul instruction (7 Dec 2026)
+
+- **The plan's phrase hid a real problem: two 4x4 int8 matrices are
+  128 bits each, and one R-type instruction carries only two 32-bit
+  source registers.** Any design pretending `mmat rd, rs1, rs2` passes
+  two matrices through rs1/rs2 is wrong on its face. So `mmat` is a
+  **launch-and-wait instruction, not a data-carrying one**: the driver
+  stages A/B with ordinary SW to the accelerator window, `mmat`
+  launches the run and stalls the pipeline until it is done, and the
+  driver reads C back with ordinary LW. That is still a real,
+  measurable benefit over the SW-only driver: one instruction replaces
+  the start-write plus the poll loop, and the pipeline stall is
+  exactly the accelerator's measured latency — no polling, no wasted
+  cycles.
+- **Encoding (R-type, custom-0): opcode 0x0B, funct3 000, funct7
+  0000000. rs1/rs2 are reserved and must be x0 in v1** — the
+  assembler rejects anything else, and the README and this log say so
+  plainly instead of dressing it up. rd receives the launch status:
+  0 = launched and completed, 1 = start ignored because the unit was
+  busy. The status is what makes rd a real destination instead of a
+  dummy. Any other funct3/funct7 under 0x0B is a NOP.
+- **Address decode (minimal Phase 5): accelerator base 0x80000000.**
+  In MEM, an access with `addr[31:28] == 4'h8` goes to the
+  accelerator, NOT to the D-cache or data_mem. The bypass is not
+  cosmetic: a D-cache line on the accelerator window would go stale
+  the moment the accelerator writes C, and a store to the window must
+  never land in data_mem either. Only `addr[7:0]` is decoded inside
+  the module, exactly the Day 5 map.
+- **Launch is a one-shot pulse, and the stall is the D-cache stall's
+  shape.** When `mmat` is in MEM and the accelerator is idle, the
+  launch is driven for exactly one cycle as a store of 1 to CTRL —
+  gated on "not yet launched this visit", so a launch never
+  re-fires on a stalled cycle and re-snapshots mid-run. While the
+  unit runs, the pipe freezes the wide way (PC, IF/ID, ID/EX, EX/MEM
+  hold, MEM/WB bubbles) and defers every redirect/flush one cycle,
+  copying the D-cache miss discipline, not reinventing it.
+- **A stale `done` must never skip a launch.** `done` stays 1 from a
+  previous run after the unit goes idle, so the stall logic only
+  consults `done` once the launch/busy decision for this visit is
+  latched (`mmat_launched` / `mmat_busy_seen`). Without that, a fresh
+  `mmat` arriving after a completed run would sail straight to WB
+  having launched nothing.
+- **A busy `mmat` reports 1 and launches nothing.** If the unit is
+  busy when the `mmat` arrives (started by an earlier SW to CTRL),
+  it stalls until done and advances with status 1; the running
+  result is untouched, because the accelerator itself ignores a
+  start written while busy. `ops` proves it: 3 completed runs in the
+  test program (two `mmat` launches + one SW start), not 4.
+- **The status is forwarded correctly from MEM, not just from WB.**
+  The first version of the forwarding mux handed a consumer the ALU
+  result for an `mmat` in MEM — always 0 — which would have lied
+  about a busy launch to the very next instruction. `mem_wb_data`
+  now selects the latched status bit for an `mmat` in MEM, and the
+  WB mux selects the status bit carried through MEM/WB (its own
+  1-bit field, not a hidden `result_src` code). The test proves it
+  with `addi x6, x5, 0` immediately after an `mmat`.
+- **The single-cycle CPU shares the decoder, so it is not a NOP
+  there — and that is fine.** The control unit is one module used by
+  both CPUs; the single-cycle CPU leaves `is_mmat` unconnected, so
+  an `mmat` there only writes the ALU result (0, since rs1/rs2 are
+  x0) to rd and never launches anything. That is why `prog_matmul`
+  runs on the pipelined CPU only, with no differential check — the
+  four old programs still run differentially and must still pass.
+- **Measured MEM occupancy: 16 cycles (6 + 6 + 4), not the 17 the
+  Day 6 spec guessed.** A clean launch spends 6 cycles in MEM: 1
+  launch cycle + 4 compute cycles + 1 cycle presenting done. The
+  busy launch spends 4, not 5: this program's `mmat` fetch missed
+  the I-cache, so it reached MEM one cycle later than the SW-started
+  run — the run was already one cycle in when it arrived. The
+  number is program-specific and is asserted as measured, with the
+  reason written here, not as a universal constant.
+- **Verification: 17/17 on the new testbench** (`tb/matmul_cpu_tb.v`,
+  `tb/prog_matmul.asm`): status 0 on both clean launches, status 1
+  on the busy launch, status forwarded 1-apart, C rows matching the
+  Python golden model for both cases (identity x mixed, all -128 x
+  all -128 saturating to 127), C rows uncorrupted by the busy
+  attempt, `ops` = 3, MEM occupancy 16. All older suites still pass
+  unchanged: pipeline regs 23/23 (two new checks: `is_mmat` and
+  status ride through and flush clear), I-cache 139/139, D-cache
+  201/201, matmul standalone 245/245, full CPU 1232/1232 with
+  differential 288/288 on all four programs.
+- **Phase 4 is done.** The fuller alternative — a memory-sequencer
+  `mmat` taking A/B/C base addresses in rs1/rs2/rd and doing 8 loads
+  + 4 stores around the accelerator — is named in the Day 6 spec as
+  the v2 instruction and deferred, not bolted on: it needs a
+  multi-cycle MEM sequencer and its own differential story. Next:
+  Phase 5 peripherals (UART/SPI — SPI is the named scope cut if GATE
+  prep squeezes).
+
 ## Day 5 — 4x4 int8 matrix-multiply accelerator, memory-mapped (6 Dec 2026)
 
 - **The accelerator is a standalone module first; the custom instruction
@@ -70,8 +159,9 @@ sees thinking, not copying. Newest entries first.
   cycles from start to done.
 - **Phase 4 is half done.** The accelerator module is in and measured.
   Next: the custom matmul instruction (custom-0 opcode 0x0B) wiring
-  it to the CPU, then Phase 5 peripherals (UART/SPI — SPI is the
-  named scope cut if GATE prep squeezes).
+  it to the CPU — done on Day 6 (see above), closing Phase 4 — then
+  Phase 5 peripherals (UART/SPI — SPI is the named scope cut if GATE
+  prep squeezes).
 
 ## Day 4 — direct-mapped data cache (5 Dec 2026)
 
