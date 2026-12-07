@@ -14,38 +14,49 @@ the pipeline is built from.
 | Piece | State |
 |---|---|
 | Single-cycle baseline (alu, control unit, regfile, memories, top CPU) | Done — copied unchanged from the verified CPU |
-| Pipeline registers (IF/ID, ID/EX, EX/MEM, MEM/WB) | Done — 21/21 checks pass |
+| Pipeline registers (IF/ID, ID/EX, EX/MEM, MEM/WB) | Done — 23/23 checks pass |
 | Pipelined datapath (split + forwarding + hazard unit) | Done — 4 programs + differential vs single-cycle CPU, see below |
 | Direct-mapped I-cache (64 lines x 1 word, 256 B, hit/miss counters) | Done — miss costs one bubble, loop hit rate measured, see below |
 | Direct-mapped D-cache (64 lines x 1 word, 256 B, write-through, no-write-allocate, load counters) | Done — load miss costs one bubble, loop hit rate measured, see below |
 | 4x4 matrix-multiply accelerator (memory-mapped, int8 + ReLU) | Done — standalone module + testbench, 4-cycle latency measured, see below |
-| Custom matmul instruction (custom-0 opcode 0x0B) | Planned |
+| Custom matmul instruction (custom-0 opcode 0x0B) | Done — launch-and-wait `mmat`, status in rd, 17/17 checks pass, see below |
 | UART TX + SPI master, SoC top level | Planned |
 | End-to-end demo: tiny MLP inference on the accelerator | Planned |
 
 Phase 3 (caches) is done — I-cache (Day 3) and D-cache (Day 4). Phase 4
-(accelerator) is half done — the accelerator module (Day 5); the custom
-matmul instruction is next.
+(accelerator) is done — the accelerator module (Day 5) and the custom
+matmul instruction wiring it to the CPU (Day 6).
 
 ## What is in this repo
 
-- `rtl/` — Verilog sources. `matmul_accel.v` is the Day 5 work
-  (memory-mapped 4x4 int8 matmul with ReLU, 16 parallel MACs, one k
-  per cycle, 4-cycle latency); `dcache.v` is the Day 4 work
-  (direct-mapped D-cache, 64 lines x 1 word, write-through,
-  no-write-allocate); `icache.v` is the Day 3 work (direct-mapped
-  I-cache, 64 lines x 1 word); `riscv_cpu_pipelined.v` and
-  `hazard_forwarding.v` are the Day 2 work; `pipeline_regs.v` is Day 1;
-  the other seven files are the verified single-cycle baseline.
+- `rtl/` — Verilog sources. `riscv_cpu_pipelined.v` is where the Day 6
+  work lives (the accelerator at 0x80000000, the `mmat` launch and stall,
+  the `is_mmat` bit through the pipeline registers);
+  `matmul_accel.v` is the Day 5 work (memory-mapped 4x4 int8 matmul
+  with ReLU, 16 parallel MACs, one k per cycle, 4-cycle latency);
+  `dcache.v` is the Day 4 work (direct-mapped D-cache, 64 lines x 1
+  word, write-through, no-write-allocate); `icache.v` is the Day 3 work
+  (direct-mapped I-cache, 64 lines x 1 word); `riscv_cpu_pipelined.v`
+  and `hazard_forwarding.v` are the Day 2 work; `pipeline_regs.v` is
+  Day 1; the other seven files are the verified single-cycle baseline.
 - `tb/` — self-checking testbenches, plus the assembler (`asm.py`) and
-  the four test programs (`.asm` + `.hex`). Every check prints PASS
+  the test programs (`.asm` + `.hex`; four differential programs plus
+  `prog_matmul` for the custom instruction). Every check prints PASS
   or FAIL, and the run ends non-zero (`$fatal`) if anything fails.
   `tb/matmul_accel_tb.v` tests the accelerator on its own: 32 cases
   (8 directed + 24 random) against a Python golden model
   (`tb/gen_matmul_vectors.py`, which writes the
   `tb/matmul_vectors_{a,b,c}.mem` files), plus start-while-busy,
   snapshot, C read-only, done-clear, unmapped-offset and reset
-  checks. `tb/dcache_tb.v` tests the data cache on its own: first load misses,
+  checks. `tb/matmul_cpu_tb.v` tests the custom `mmat` instruction on
+  the pipelined CPU only (`tb/prog_matmul.asm`, assembled by `tb/asm.py`,
+  which also accepts the `mmat` mnemonic): two clean launches with C
+  rows checked against the Python golden model, a busy launch that must
+  report status 1 without corrupting the running result, the status
+  forwarded to the very next instruction, and the measured MEM
+  occupancy of 16 cycles. There is no differential check for this
+  program — the single-cycle CPU has no accelerator.
+  `tb/dcache_tb.v` tests the data cache on its own: first load misses,
   second hits, every load size with sign/zero extension, loop hit rate,
   tag eviction (word 0 vs word 64), byte/halfword store-load merge,
   no-write-allocate, and reset clearing the cache. `tb/icache_tb.v`
@@ -61,7 +72,7 @@ matmul instruction is next.
 Needs Icarus Verilog 12.0.
 
 ```sh
-# Pipeline registers only (21 checks)
+# Pipeline registers only (23 checks)
 iverilog -o sim/pipeline_regs_tb.vvp rtl/pipeline_regs.v tb/pipeline_regs_tb.v
 vvp sim/pipeline_regs_tb.vvp
 
@@ -86,19 +97,27 @@ vvp sim/matmul_accel_tb.vvp
 # I-cache counter checks)
 iverilog -o sim/cpu_pipelined_tb.vvp rtl/*.v tb/cpu_pipelined_tb.v
 vvp sim/cpu_pipelined_tb.vvp
+
+# Custom mmat instruction only (pipelined CPU, no differential check:
+# the single-cycle CPU has no accelerator)
+iverilog -o sim/matmul_cpu_tb.vvp rtl/*.v tb/matmul_cpu_tb.v
+vvp sim/matmul_cpu_tb.vvp
 ```
 
 Expected: the I-cache test prints a 63% hit rate (21 hits / 12 misses
 over 33 fetch presentations before its reset check) and the D-cache test
 prints a 59% hit rate (26 hits / 18 misses over 44 load presentations,
 with its loop's second pass at 8/8 hits), and both end in
-`ALL TESTS PASSED`; `PIPELINE REGS TEST SUMMARY: 21/21 passed`,
+`ALL TESTS PASSED`; `PIPELINE REGS TEST SUMMARY: 23/23 passed`,
 `ICACHE TEST SUMMARY: 139/139 passed`,
 `DCACHE TEST SUMMARY: 201/201 passed`,
-`MATMUL ACCEL TEST SUMMARY: 245/245 passed` and
-`PIPELINED CPU TEST SUMMARY: 1232/1232 passed`, all ending in
+`MATMUL ACCEL TEST SUMMARY: 245/245 passed`,
+`PIPELINED CPU TEST SUMMARY: 1232/1232 passed` and
+`MMAT CPU TEST SUMMARY: 17/17 passed`, all ending in
 `ALL TESTS PASSED`. The accelerator run also prints a measured
-start-to-done latency of 4 cycles on every case. The CPU run also prints the
+start-to-done latency of 4 cycles on every case. The mmat run also
+prints the measured MEM occupancy of 16 cycles (6 + 6 + 4 — see
+`docs/design-log.md` for why the busy launch is 4, not 5). The CPU run also prints the
 I-cache counters per program; prog_branch must show a hit rate above
 50% (its 3-instruction loop runs 5 times; measured 61%). It also prints
 the D-cache counters per program (loads only): prog_arith 9 hits /
@@ -118,10 +137,12 @@ the D-cache counters per program (loads only): prog_arith 9 hits /
   reads back the 4x4 result. A Python golden model checks the results.
   It takes 4 cycles from start to done (measured in simulation, one k
   per cycle with 16 parallel MACs) and applies ReLU + saturation to
-  [0, 127] itself, so the CPU reads finished activations. In Phase 4
-  it also gets a custom matmul instruction in the RISC-V
-  custom-0 opcode space, so a program can launch it straight from the
-  register file.
+  [0, 127] itself, so the CPU reads finished activations. It also has
+  a custom matmul instruction in the RISC-V custom-0 opcode space:
+  `mmat rd, x0, x0` launches a run straight from the pipeline and
+  writes the launch status (0 = launched and done, 1 = ignored, the
+  unit was busy) into rd; the driver still stages A/B and reads C back
+  with ordinary SW/LW to the 0x80000000 window.
 - Branch resolved in EX, JAL in ID (see `docs/design-log.md` for why).
 - Out of scope for this version: M-extension, floating point, DMA, an
   operating system, and real FPGA board bring-up.
