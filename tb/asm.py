@@ -14,6 +14,9 @@ Supported instructions (real RV32I only, no pseudos except `nop`):
   B-type: beq bne blt bge bltu bgeu
   U-type: lui auipc
   J-type: jal
+  Custom: mmat rd, x0, x0 (custom-0 opcode 0x0B, funct3 000, funct7
+          0000000 — launches the 4x4 matmul accelerator; rs1/rs2 are
+          reserved and must be x0 in v1, enforced here)
 Labels (`loop:`) may be used as branch/jump targets (relative offset);
 load/store/jalr immediates are numeric only. Registers are x0-x31
 (zero/ra/sp/gp/tp also accepted). Immediates are decimal, 0x hex, or
@@ -214,6 +217,17 @@ def assemble(lines):
             off, rs1 = parse_mem(args[1])
             words.append((pc, enc_i(imm(off, 12), rs1, 0b000, rd,
                                    OP_JALR), src))
+        elif op == "mmat":
+            # Custom matmul launch (custom-0 opcode 0x0B). v1: rs1/rs2
+            # are reserved and must be x0 — silently accepting a
+            # nonzero operand would lie about what the instruction does.
+            rd, rs1, rs2 = reg(args[0]), reg(args[1]), reg(args[2])
+            if rs1 != 0 or rs2 != 0:
+                raise ValueError(
+                    f"pc 0x{pc:04x}: mmat rs1/rs2 must be x0 in v1 "
+                    f"(got x{rs1}, x{rs2})")
+            words.append((pc, enc_r(0, rs2, rs1, 0b000, rd, 0b0001011),
+                          src))
         else:
             raise ValueError(f"pc 0x{pc:04x}: unknown instruction '{op}'")
     return words, labels
