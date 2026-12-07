@@ -25,6 +25,10 @@
 //   JALR   |  1   |  0   |  0   |  1   |  0   |  10     |  0   |  1   | 00   | 000
 //   LUI    |  1   |  0   |  0   |  1   |  0   |  11     |  0   |  0   | 00   | 011
 //   AUIPC  |  1   |  0   |  0   |  1   |  1   |  00     |  0   |  0   | 00   | 011
+//   MMAT   |  1   |  0   |  0   |  0   |  0   |  00     |  0   |  0   | 00   | 000
+//          (custom-0 opcode 0x0B, funct3 000, funct7 0000000; is_mmat = 1.
+//           The MEM stage launches the accelerator and writes the launch
+//           status back to rd; the ALU result is meaningless for it.)
 //
 //   result_src: 00 = ALU result, 01 = data-memory read data,
 //               10 = PC+4 (JAL/JALR return address), 11 = immediate (LUI).
@@ -68,7 +72,17 @@ module control_unit (
     output reg        jump,      // this is JAL or JALR
     output reg  [1:0] alu_op,    // to the ALU decoder (see table above)
     output reg  [2:0] imm_src,   // to the immediate generator
-    output reg  [3:0] alu_ctrl   // to the ALU (Harris & Harris encoding)
+    output reg  [3:0] alu_ctrl,  // to the ALU (Harris & Harris encoding)
+    output reg        is_mmat    // 1 = custom matmul launch instruction
+                                 // (custom-0 opcode 0x0B); the pipelined
+                                 // CPU uses it in MEM. The single-cycle
+                                 // CPU shares this decoder and leaves
+                                 // is_mmat unconnected, so an mmat there
+                                 // only writes the ALU result (0, since
+                                 // rs1/rs2 are x0) to rd and never
+                                 // launches anything — prog_matmul is
+                                 // therefore pipelined-only, never run
+                                 // differentially (see tb/matmul_cpu_tb.v)
 );
 
     // Opcodes (RV32I base ISA).
@@ -82,6 +96,7 @@ module control_unit (
     localparam OP_JALR  = 7'b1100111;
     localparam OP_LUI   = 7'b0110111;
     localparam OP_AUIPC = 7'b0010111;
+    localparam OP_CUSTOM0 = 7'b0001011; // mmat: funct3 000, funct7 0000000
 
     // ALU control codes — must match rtl/alu.v.
     localparam ALU_ADD  = 4'b0000;
@@ -108,6 +123,7 @@ module control_unit (
         jump       = 1'b0;
         alu_op     = 2'b00;
         imm_src    = 3'b000;
+        is_mmat    = 1'b0;
 
         case (opcode)
             OP_RTYPE: begin
@@ -165,6 +181,18 @@ module control_unit (
                 alu_a_pc  = 1'b1;    // ALU input A is the PC
                 alu_op    = 2'b00;   // ADD: PC + imm
                 imm_src   = 3'b011;  // U-type immediate
+            end
+            OP_CUSTOM0: begin
+                // mmat rd, x0, x0 — the ONLY defined custom-0
+                // instruction. Any other funct3/funct7 under 0x0B
+                // falls through as a NOP (the safe defaults above).
+                // rs1/rs2 are reserved and must be x0 in v1; the
+                // assembler rejects anything else, so the decoder
+                // does not need to check them.
+                if (funct3 == 3'b000 && funct7 == 7'b0000000) begin
+                    reg_write = 1'b1; // rd gets the launch status
+                    is_mmat   = 1'b1;
+                end
             end
             default: begin
                 // All defaults above: a harmless no-op.
