@@ -39,6 +39,7 @@ module pipeline_regs_tb;
     // ---- ID/EX signals ----------------------------------------------------
     reg         id_reg_write, id_mem_write, id_mem_read, id_alu_src;
     reg         id_alu_a_pc, id_branch, id_jump;
+    reg         id_is_mmat;
     reg  [1:0]  id_result_src;
     reg  [3:0]  id_alu_ctrl;
     reg  [2:0]  id_funct3_in;
@@ -46,6 +47,7 @@ module pipeline_regs_tb;
     reg  [4:0]  id_rs1_in, id_rs2_in, id_rd_in;
     wire        id_reg_write_o, id_mem_write_o, id_mem_read_o, id_alu_src_o;
     wire        id_alu_a_pc_o, id_branch_o, id_jump_o;
+    wire        id_is_mmat_o;
     wire [1:0]  id_result_src_o;
     wire [3:0]  id_alu_ctrl_o;
     wire [2:0]  id_funct3_o;
@@ -59,6 +61,7 @@ module pipeline_regs_tb;
         .alu_a_pc_in(id_alu_a_pc), .branch_in(id_branch), .jump_in(id_jump),
         .result_src_in(id_result_src), .alu_ctrl_in(id_alu_ctrl),
         .funct3_in(id_funct3_in),
+        .is_mmat_in(id_is_mmat),
         .read_data1_in(id_rd1_in), .read_data2_in(id_rd2_in),
         .imm_in(id_imm_in), .rs1_in(id_rs1_in), .rs2_in(id_rs2_in),
         .rd_in(id_rd_in), .pc_in(id_pc_in), .pc_plus4_in(id_pc4_in),
@@ -67,6 +70,7 @@ module pipeline_regs_tb;
         .alu_a_pc_out(id_alu_a_pc_o), .branch_out(id_branch_o),
         .jump_out(id_jump_o), .result_src_out(id_result_src_o),
         .alu_ctrl_out(id_alu_ctrl_o), .funct3_out(id_funct3_o),
+        .is_mmat_out(id_is_mmat_o),
         .read_data1_out(id_rd1_o), .read_data2_out(id_rd2_o),
         .imm_out(id_imm_o), .rs1_out(id_rs1_o), .rs2_out(id_rs2_o),
         .rd_out(id_rd_o), .pc_out(id_pc_o), .pc_plus4_out(id_pc4_o)
@@ -74,11 +78,13 @@ module pipeline_regs_tb;
 
     // ---- EX/MEM signals ---------------------------------------------------
     reg         ex_reg_write, ex_mem_write, ex_mem_read;
+    reg         ex_is_mmat;
     reg  [1:0]  ex_result_src;
     reg  [31:0] ex_alu_in, ex_wd_in, ex_pc4_in, ex_imm_in;
     reg  [2:0]  ex_funct3_in;
     reg  [4:0]  ex_rd_in;
     wire        ex_reg_write_o, ex_mem_write_o, ex_mem_read_o;
+    wire        ex_is_mmat_o;
     wire [1:0]  ex_result_src_o;
     wire [31:0] ex_alu_o, ex_wd_o, ex_pc4_o, ex_imm_o;
     wire [2:0]  ex_funct3_o;
@@ -88,11 +94,13 @@ module pipeline_regs_tb;
         .clk(clk), .rst(rst), .stall(stall), .flush(flush),
         .reg_write_in(ex_reg_write), .mem_write_in(ex_mem_write),
         .mem_read_in(ex_mem_read), .result_src_in(ex_result_src),
+        .is_mmat_in(ex_is_mmat),
         .alu_result_in(ex_alu_in), .write_data_in(ex_wd_in),
         .funct3_in(ex_funct3_in), .imm_in(ex_imm_in),
         .rd_in(ex_rd_in), .pc_plus4_in(ex_pc4_in),
         .reg_write_out(ex_reg_write_o), .mem_write_out(ex_mem_write_o),
         .mem_read_out(ex_mem_read_o), .result_src_out(ex_result_src_o),
+        .is_mmat_out(ex_is_mmat_o),
         .alu_result_out(ex_alu_o), .write_data_out(ex_wd_o),
         .funct3_out(ex_funct3_o), .imm_out(ex_imm_o),
         .rd_out(ex_rd_o), .pc_plus4_out(ex_pc4_o)
@@ -100,10 +108,12 @@ module pipeline_regs_tb;
 
     // ---- MEM/WB signals ---------------------------------------------------
     reg         wb_reg_write;
+    reg         wb_is_mmat, wb_mmat_status;
     reg  [1:0]  wb_result_src;
     reg  [31:0] wb_rdata_in, wb_alu_in, wb_pc4_in, wb_imm_in;
     reg  [4:0]  wb_rd_in;
     wire        wb_reg_write_o;
+    wire        wb_is_mmat_o, wb_mmat_status_o;
     wire [1:0]  wb_result_src_o;
     wire [31:0] wb_rdata_o, wb_alu_o, wb_pc4_o, wb_imm_o;
     wire [4:0]  wb_rd_o;
@@ -111,10 +121,12 @@ module pipeline_regs_tb;
     mem_wb_reg mem_wb (
         .clk(clk), .rst(rst), .stall(stall), .flush(flush),
         .reg_write_in(wb_reg_write), .result_src_in(wb_result_src),
+        .is_mmat_in(wb_is_mmat), .mmat_status_in(wb_mmat_status),
         .read_data_in(wb_rdata_in), .alu_result_in(wb_alu_in),
         .imm_in(wb_imm_in),
         .rd_in(wb_rd_in), .pc_plus4_in(wb_pc4_in),
         .reg_write_out(wb_reg_write_o), .result_src_out(wb_result_src_o),
+        .is_mmat_out(wb_is_mmat_o), .mmat_status_out(wb_mmat_status_o),
         .read_data_out(wb_rdata_o), .alu_result_out(wb_alu_o),
         .imm_out(wb_imm_o), .rd_out(wb_rd_o), .pc_plus4_out(wb_pc4_o)
     );
@@ -228,15 +240,18 @@ module pipeline_regs_tb;
             if_instr_in = 32'd0; if_pc_in = 32'd0; if_pc4_in = 32'd0;
             id_reg_write = 0; id_mem_write = 0; id_mem_read = 0;
             id_alu_src = 0; id_alu_a_pc = 0; id_branch = 0; id_jump = 0;
+            id_is_mmat = 0;
             id_result_src = 0; id_alu_ctrl = 0; id_funct3_in = 0;
             id_rd1_in = 0; id_rd2_in = 0; id_imm_in = 0;
             id_rs1_in = 0; id_rs2_in = 0; id_rd_in = 0;
             id_pc_in = 0; id_pc4_in = 0;
             ex_reg_write = 0; ex_mem_write = 0; ex_mem_read = 0;
+            ex_is_mmat = 0;
             ex_result_src = 0; ex_alu_in = 0; ex_wd_in = 0;
             ex_funct3_in = 0; ex_imm_in = 0;
             ex_rd_in = 0; ex_pc4_in = 0;
             wb_reg_write = 0; wb_result_src = 0;
+            wb_is_mmat = 0; wb_mmat_status = 0;
             wb_rdata_in = 0; wb_alu_in = 0; wb_imm_in = 0;
             wb_rd_in = 0; wb_pc4_in = 0;
         end
@@ -380,6 +395,38 @@ module pipeline_regs_tb;
         @(posedge clk); #1;
         check_mem_wb(0, 2'b00, 32'd0, 32'd0, 32'd0, 32'd0, 5'd0,
                      "flush clears");
+        flush = 0;
+
+        // is_mmat rides ID/EX -> EX/MEM -> MEM/WB, and mmat_status
+        // rides MEM/WB only (Day 6). Drive all three with the bit set.
+        id_is_mmat = 1; ex_is_mmat = 1;
+        wb_is_mmat = 1; wb_mmat_status = 1;
+        @(posedge clk); #1;
+        total = total + 1;
+        if (id_is_mmat_o !== 1'b1 || ex_is_mmat_o !== 1'b1 ||
+            wb_is_mmat_o !== 1'b1 || wb_mmat_status_o !== 1'b1) begin
+            errors = errors + 1;
+            $display("FAIL is_mmat/status: got id=%b ex=%b wb=%b status=%b, want 1 1 1 1",
+                     id_is_mmat_o, ex_is_mmat_o, wb_is_mmat_o,
+                     wb_mmat_status_o);
+        end else begin
+            $display("PASS is_mmat/status ride through all three registers");
+        end
+
+        // Flush clears the mmat bits too (a flushed mmat must not
+        // launch anything or write a status back).
+        flush = 1;
+        @(posedge clk); #1;
+        total = total + 1;
+        if (id_is_mmat_o !== 1'b0 || ex_is_mmat_o !== 1'b0 ||
+            wb_is_mmat_o !== 1'b0 || wb_mmat_status_o !== 1'b0) begin
+            errors = errors + 1;
+            $display("FAIL is_mmat/status flush: got id=%b ex=%b wb=%b status=%b, want 0 0 0 0",
+                     id_is_mmat_o, ex_is_mmat_o, wb_is_mmat_o,
+                     wb_mmat_status_o);
+        end else begin
+            $display("PASS is_mmat/status flush clears to 0");
+        end
         flush = 0;
 
         // ---- summary -------------------------------------------------------
