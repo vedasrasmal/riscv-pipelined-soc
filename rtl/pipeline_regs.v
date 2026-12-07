@@ -9,8 +9,11 @@
 //   ID/EX  : decoded control + register-file outputs + immediate + addresses
 //            + funct3 (branch compare in EX, load/store size in MEM)
 //   EX/MEM : ALU result + store data + destination + control + funct3 + imm
-//            (imm reaches WB so LUI can write it back)
+//            (imm reaches WB so LUI can write it back) + is_mmat (the
+//            custom matmul launch bit, carried so MEM knows to launch)
 //   MEM/WB : loaded data + ALU result + destination + control + imm
+//            + is_mmat + mmat_status (the launch status MEM decided:
+//            0 = launched and completed, 1 = ignored, unit was busy)
 //
 // Every register has the same control discipline:
 //   rst   (synchronous, active high) : outputs return to the bubble value
@@ -76,6 +79,7 @@ module id_ex_reg (
     input  wire [3:0]  alu_ctrl_in,
     input  wire [2:0]  funct3_in, // carried to EX (branch compare) and
                                   // on to MEM (load/store size in data_mem)
+    input  wire        is_mmat_in, // custom matmul launch (Day 6)
     // datapath values
     input  wire [31:0] read_data1_in,
     input  wire [31:0] read_data2_in,
@@ -95,6 +99,7 @@ module id_ex_reg (
     output reg  [1:0]  result_src_out,
     output reg  [3:0]  alu_ctrl_out,
     output reg  [2:0]  funct3_out,
+    output reg         is_mmat_out,
     output reg  [31:0] read_data1_out,
     output reg  [31:0] read_data2_out,
     output reg  [31:0] imm_out,
@@ -116,6 +121,7 @@ module id_ex_reg (
             result_src_out <= 2'b00;
             alu_ctrl_out   <= 4'b0000;
             funct3_out     <= 3'b000;
+            is_mmat_out    <= 1'b0;
             read_data1_out <= 32'd0;
             read_data2_out <= 32'd0;
             imm_out        <= 32'd0;
@@ -135,6 +141,7 @@ module id_ex_reg (
             result_src_out <= result_src_in;
             alu_ctrl_out   <= alu_ctrl_in;
             funct3_out     <= funct3_in;
+            is_mmat_out    <= is_mmat_in;
             read_data1_out <= read_data1_in;
             read_data2_out <= read_data2_in;
             imm_out        <= imm_in;
@@ -157,6 +164,7 @@ module ex_mem_reg (
     input  wire        mem_write_in,
     input  wire        mem_read_in,
     input  wire [1:0]  result_src_in,
+    input  wire        is_mmat_in, // custom matmul launch (Day 6)
     input  wire [31:0] alu_result_in,
     input  wire [31:0] write_data_in, // store data (rs2 value)
     input  wire [2:0]  funct3_in,    // to MEM: load/store size in data_mem
@@ -167,6 +175,7 @@ module ex_mem_reg (
     output reg         mem_write_out,
     output reg         mem_read_out,
     output reg  [1:0]  result_src_out,
+    output reg         is_mmat_out,
     output reg  [31:0] alu_result_out,
     output reg  [31:0] write_data_out,
     output reg  [2:0]  funct3_out,
@@ -180,6 +189,7 @@ module ex_mem_reg (
             mem_write_out  <= 1'b0;
             mem_read_out   <= 1'b0;
             result_src_out <= 2'b00;
+            is_mmat_out    <= 1'b0;
             alu_result_out <= 32'd0;
             write_data_out <= 32'd0;
             funct3_out     <= 3'b000;
@@ -191,6 +201,7 @@ module ex_mem_reg (
             mem_write_out  <= mem_write_in;
             mem_read_out   <= mem_read_in;
             result_src_out <= result_src_in;
+            is_mmat_out    <= is_mmat_in;
             alu_result_out <= alu_result_in;
             write_data_out <= write_data_in;
             funct3_out     <= funct3_in;
@@ -209,6 +220,9 @@ module mem_wb_reg (
     input  wire        flush,
     input  wire        reg_write_in,
     input  wire [1:0]  result_src_in,
+    input  wire        is_mmat_in,    // custom matmul launch (Day 6)
+    input  wire        mmat_status_in,// launch status from MEM:
+                                      // 0 launched+done, 1 busy-ignored
     input  wire [31:0] read_data_in,  // data loaded from memory
     input  wire [31:0] alu_result_in,
     input  wire [31:0] imm_in,        // LUI writes back the immediate
@@ -216,6 +230,8 @@ module mem_wb_reg (
     input  wire [31:0] pc_plus4_in,
     output reg         reg_write_out,
     output reg  [1:0]  result_src_out,
+    output reg         is_mmat_out,
+    output reg         mmat_status_out,
     output reg  [31:0] read_data_out,
     output reg  [31:0] alu_result_out,
     output reg  [31:0] imm_out,
@@ -226,6 +242,8 @@ module mem_wb_reg (
         if (rst || flush) begin
             reg_write_out  <= 1'b0;
             result_src_out <= 2'b00;
+            is_mmat_out    <= 1'b0;
+            mmat_status_out <= 1'b0;
             read_data_out  <= 32'd0;
             alu_result_out <= 32'd0;
             imm_out        <= 32'd0;
@@ -234,6 +252,8 @@ module mem_wb_reg (
         end else if (!stall) begin
             reg_write_out  <= reg_write_in;
             result_src_out <= result_src_in;
+            is_mmat_out    <= is_mmat_in;
+            mmat_status_out <= mmat_status_in;
             read_data_out  <= read_data_in;
             alu_result_out <= alu_result_in;
             imm_out        <= imm_in;
