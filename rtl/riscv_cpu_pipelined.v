@@ -22,7 +22,17 @@
 //         pipe one cycle — PC, IF/ID, ID/EX and EX/MEM hold, MEM/WB
 //         takes a bubble — and the re-presentation next cycle hits.
 //         Stores are write-through and never stall.
-//   WB  : write-back mux (ALU result / loaded data / PC+4 / immediate).
+//         The memory-mapped matmul accelerator lives at 0x80000000
+//         (MEM stage, Day 6): loads/stores to that window bypass the
+//         D-cache and data_mem entirely and talk to the accelerator
+//         instead (a D-cache line there would go stale the moment the
+//         accelerator writes C). The custom `mmat` instruction
+//         (custom-0 opcode 0x0B) launches a run from MEM and stalls
+//         the pipe the same wide way a load miss does, until the
+//         accelerator reports done; rd gets the launch status
+//         (0 = launched and done, 1 = ignored, unit was busy).
+//   WB  : write-back mux (ALU result / loaded data / PC+4 / immediate),
+//         plus the mmat status when the instruction in WB is an mmat.
 //
 // Hazard handling (see rtl/hazard_forwarding.v):
 //   - Forwarding to EX from EX/MEM (newest) and MEM/WB, for ALU inputs
@@ -109,8 +119,8 @@ module riscv_cpu_pipelined #(
     // difference from the load-use / I-cache stall, where the EX
     // instruction advances to MEM on the same clock edge the bubble
     // enters EX.
-    // The stall also DEFERS every redirect/flush decision one cycle:
-    // dcache_stall has top priority in pc_next, and both register
+    // A wide stall also DEFERS every redirect/flush decision one cycle:
+    // wide_stall has top priority in pc_next, and both register
     // flushes are gated off while it is high. The instructions are
     // still in place, so a taken branch or JAL re-fires next cycle, in
     // sync with its flush. Without the deferral, the PC would jump a
@@ -119,7 +129,13 @@ module riscv_cpu_pipelined #(
     // ID/EX is stalled.
     wire        dcache_hit, dcache_miss;
     wire        dcache_stall = dcache_miss;
-    wire        stall = stall_front || dcache_stall;
+    // The mmat launch stall (MEM stage, Day 6) is the same WIDE stall
+    // as a D-cache load miss — same frozen pipe, same deferred flushes
+    // — so both share one signal from here down. The two can never
+    // coincide: an mmat is not a load, and a load never launches.
+    wire        mmat_stall; // assigned in the MEM stage below
+    wire        wide_stall = dcache_stall || mmat_stall;
+    wire        stall = stall_front || wide_stall;
     wire        ex_taken;     // taken branch or JALR in EX
     wire        id_jal;       // JAL in ID (resolved in ID)
     wire [31:0] ex_target;    // branch / JALR target from EX
@@ -139,11 +155,11 @@ module riscv_cpu_pipelined #(
     // this gate, prog_branch's `jal x12, skip7` was lost and x12 stayed
     // 0 instead of the return address.)
     // A D-cache stall never reaches this formula as a flush: the
-    // ID/EX flush is gated off while dcache_stall is high (see the
+    // ID/EX flush is gated off while wide_stall is high (see the
     // register below), so a load-use stall coinciding with a MEM miss
     // holds the EX instruction instead of flushing it away.
     wire        flush_id_ex = ex_taken || (stall_front && !flush_if_id);
-    wire [31:0] pc_next = dcache_stall ? pc :
+    wire [31:0] pc_next = wide_stall ? pc :
                           ex_taken ? ex_target :
                           id_jal   ? jal_target :
                           stall_front ? pc :
@@ -153,7 +169,7 @@ module riscv_cpu_pipelined #(
     wire [31:0] id_instr, id_pc, id_pc_plus4;
     if_id_reg u_if_id (
         .clk(clk), .rst(rst), .stall(stall),
-        .flush(flush_if_id && !dcache_stall), // a D-cache stall defers
+        .flush(flush_if_id && !wide_stall), // a wide stall defers
         // the flush one cycle: IF/ID must hold the ID instruction while
         // the pipe is frozen (see the control-signals note above)
         .instr_in(if_instr), .pc_in(pc), .pc_plus4_in(pc_plus4),
@@ -170,6 +186,7 @@ module riscv_cpu_pipelined #(
 
     wire        id_reg_write, id_mem_write, id_mem_read;
     wire        id_alu_src, id_alu_a_pc, id_branch, id_jump;
+    wire        id_is_mmat;
     wire [1:0]  id_result_src, id_alu_op;
     wire [2:0]  id_imm_src;
     wire [3:0]  id_alu_ctrl;
@@ -188,7 +205,8 @@ module riscv_cpu_pipelined #(
         .jump(id_jump),
         .alu_op(id_alu_op),
         .imm_src(id_imm_src),
-        .alu_ctrl(id_alu_ctrl)
+        .alu_ctrl(id_alu_ctrl),
+        .is_mmat(id_is_mmat)
     );
 
     wire [31:0] id_imm;
@@ -199,9 +217,10 @@ module riscv_cpu_pipelined #(
     );
 
     // Which source registers does the instruction in ID actually read?
-    // (JAL, LUI and AUIPC read none; gating the hazard check on this
-    // avoids a spurious stall when their rs fields happen to match a
-    // load's destination.)
+    // (JAL, LUI, AUIPC and mmat read none; gating the hazard check on
+    // this avoids a spurious stall when their rs fields happen to match
+    // a load's destination. mmat's rs1/rs2 are reserved x0 in v1, so
+    // custom-0 is simply absent from both lists below.)
     wire id_uses_rs1 = (id_opcode == 7'b0110011) || // R-type
                        (id_opcode == 7'b0010011) || // I-type ALU
                        (id_opcode == 7'b0000011) || // load
@@ -244,6 +263,7 @@ module riscv_cpu_pipelined #(
     // ---- ID/EX register ----------------------------------------------------
     wire        ex_reg_write, ex_mem_write, ex_mem_read;
     wire        ex_alu_src, ex_alu_a_pc, ex_branch, ex_jump;
+    wire        ex_is_mmat;
     wire [1:0]  ex_result_src;
     wire [3:0]  ex_alu_ctrl;
     wire [2:0]  ex_funct3;
@@ -251,9 +271,10 @@ module riscv_cpu_pipelined #(
     wire [4:0]  ex_rs1, ex_rs2, ex_rd;
 
     id_ex_reg u_id_ex (
-        .clk(clk), .rst(rst), .stall(dcache_stall),
-        .flush(flush_id_ex && !dcache_stall), // hold, don't flush, the
-        // EX instruction while a MEM load miss freezes the pipe
+        .clk(clk), .rst(rst), .stall(wide_stall),
+        .flush(flush_id_ex && !wide_stall), // hold, don't flush, the
+        // EX instruction while a MEM load miss or an mmat launch
+        // freezes the pipe
         .reg_write_in(id_reg_write), .mem_write_in(id_mem_write),
         .mem_read_in(id_mem_read), .alu_src_in(id_alu_src),
         .alu_a_pc_in(id_alu_a_pc), .branch_in(id_branch),
@@ -261,6 +282,7 @@ module riscv_cpu_pipelined #(
         .jump_in(id_jump && !id_jal),
         .result_src_in(id_result_src), .alu_ctrl_in(id_alu_ctrl),
         .funct3_in(id_funct3),
+        .is_mmat_in(id_is_mmat),
         .read_data1_in(id_rd1), .read_data2_in(id_rd2),
         .imm_in(id_imm), .rs1_in(id_rs1), .rs2_in(id_rs2),
         .rd_in(id_rd), .pc_in(id_pc), .pc_plus4_in(id_pc_plus4),
@@ -269,6 +291,7 @@ module riscv_cpu_pipelined #(
         .alu_a_pc_out(ex_alu_a_pc), .branch_out(ex_branch),
         .jump_out(ex_jump), .result_src_out(ex_result_src),
         .alu_ctrl_out(ex_alu_ctrl), .funct3_out(ex_funct3),
+        .is_mmat_out(ex_is_mmat),
         .read_data1_out(ex_rd1), .read_data2_out(ex_rd2),
         .imm_out(ex_imm), .rs1_out(ex_rs1), .rs2_out(ex_rs2),
         .rd_out(ex_rd), .pc_out(ex_pc), .pc_plus4_out(ex_pc_plus4)
@@ -288,22 +311,33 @@ module riscv_cpu_pipelined #(
     // ---- EX/MEM and MEM/WB registers (declared here: EX forwarding needs
     //      their write-back values, which are built from their outputs) -----
     wire        mem_reg_write, mem_mem_write, mem_mem_read;
+    wire        mem_is_mmat;
     wire [1:0]  mem_result_src;
     wire [31:0] mem_alu_result, mem_write_data, mem_pc_plus4, mem_imm;
     wire [2:0]  mem_funct3;
     wire [4:0]  mem_rd;
 
     wire [31:0] wb_read_data, wb_alu_result, wb_pc_plus4, wb_imm;
+    wire        wb_is_mmat, wb_mmat_status;
     wire [1:0]  wb_result_src;
 
     // Write-back value of the instruction in MEM: for a load this is the
     // data just read from memory (combinational in the MEM stage).
-    wire [31:0] mem_wb_data = (mem_result_src == 2'b01) ? dmem_read_data :
+    // For an mmat it is the launch status, not the ALU result: a
+    // consumer one instruction behind the mmat forwards from MEM while
+    // the mmat is stalled there, so the status must already be right
+    // here (mmat_busy_seen is latched in MEM, below) — forwarding the
+    // ALU result (always 0 for mmat) would hand a busy launch a 0.
+    wire [31:0] mem_wb_data = mem_is_mmat ? {31'b0, mmat_busy_seen} :
+                              (mem_result_src == 2'b01) ? dmem_read_data :
                               (mem_result_src == 2'b10) ? mem_pc_plus4 :
                               (mem_result_src == 2'b11) ? mem_imm :
                                                           mem_alu_result;
-    // Write-back value of the instruction in WB (the WB mux).
-    assign wb_write_data = (wb_result_src == 2'b01) ? wb_read_data :
+    // Write-back value of the instruction in WB (the WB mux). An mmat
+    // writes back its launch status, which rides MEM/WB as one bit —
+    // it is not hidden in a result_src code.
+    assign wb_write_data = wb_is_mmat ? {31'b0, wb_mmat_status} :
+                           (wb_result_src == 2'b01) ? wb_read_data :
                            (wb_result_src == 2'b10) ? wb_pc_plus4 :
                            (wb_result_src == 2'b11) ? wb_imm :
                                                       wb_alu_result;
@@ -377,15 +411,18 @@ module riscv_cpu_pipelined #(
 
     // ---- EX/MEM register ---------------------------------------------------
     ex_mem_reg u_ex_mem (
-        .clk(clk), .rst(rst), .stall(dcache_stall), .flush(1'b0),
-        // hold the missing load in MEM so it is re-presented next cycle
+        .clk(clk), .rst(rst), .stall(wide_stall), .flush(1'b0),
+        // hold the missing load in MEM so it is re-presented next cycle;
+        // hold an mmat in MEM the same way while it waits for done
         .reg_write_in(ex_reg_write), .mem_write_in(ex_mem_write),
         .mem_read_in(ex_mem_read), .result_src_in(ex_result_src),
+        .is_mmat_in(ex_is_mmat),
         .alu_result_in(alu_result), .write_data_in(ex_store_data),
         .funct3_in(ex_funct3), .imm_in(ex_imm),
         .rd_in(ex_rd), .pc_plus4_in(ex_pc_plus4),
         .reg_write_out(mem_reg_write), .mem_write_out(mem_mem_write),
         .mem_read_out(mem_mem_read), .result_src_out(mem_result_src),
+        .is_mmat_out(mem_is_mmat),
         .alu_result_out(mem_alu_result), .write_data_out(mem_write_data),
         .funct3_out(mem_funct3), .imm_out(mem_imm),
         .rd_out(mem_rd), .pc_plus4_out(mem_pc_plus4)
@@ -398,44 +435,125 @@ module riscv_cpu_pipelined #(
     // path and merges a store into a cached line. data_mem's raw word
     // (read_word) is the refill source — its extended read_data cannot
     // give the whole word back, so that port is left unconnected here.
+    //
+    // Accelerator window (Day 6): an access whose address is in
+    // 0x80000000-0x8FFFFFFF goes to the matmul accelerator, NOT to
+    // data_mem or the D-cache. The D-cache must never see these
+    // addresses — a cached C row would go stale the moment the
+    // accelerator writes a new result — so both are gated off here
+    // and the read mux below selects the accelerator's data instead.
+    wire        is_accel = (mem_alu_result[31:28] == 4'h8);
     wire [31:0] dmem_raw_word;
     data_mem u_dmem (
         .clk(clk),
         .addr(mem_alu_result),
         .write_data(mem_write_data),
         .funct3(mem_funct3),
-        .mem_write(mem_mem_write),
-        .mem_read(mem_mem_read),
+        .mem_write(mem_mem_write && !is_accel),
+        .mem_read(mem_mem_read && !is_accel),
         .read_word(dmem_raw_word)
     );
 
-    wire [31:0] dmem_read_data;
+    wire [31:0] dcache_read_data;
     dcache u_dcache (
         .clk(clk),
         .rst(rst),
         .addr(mem_alu_result),
         .write_data(mem_write_data),
         .funct3(mem_funct3),
-        .mem_write(mem_mem_write),
-        .mem_read(mem_mem_read),
+        .mem_write(mem_mem_write && !is_accel),
+        .mem_read(mem_mem_read && !is_accel),
         .refill_word(dmem_raw_word),
-        .read_data(dmem_read_data),
+        .read_data(dcache_read_data),
         .hit(dcache_hit),
         .miss(dcache_miss),
         .hits(dcache_hits),
         .misses(dcache_misses)
     );
 
+    // ---- matmul accelerator + mmat launch (MEM stage, Day 6) --------------
+    // An mmat in MEM launches the accelerator exactly like a store of
+    // 1 to CTRL at 0x80000000 would, but only once per visit: the
+    // launch pulse is gated on the accelerator being idle and on this
+    // mmat not having launched (or seen busy) already. While the unit
+    // runs, the pipe stalls the wide way (see wide_stall above); when
+    // done is set the mmat advances to WB with its status. A second
+    // mmat — or an SW start — issued while the unit is busy is NOT
+    // relaunched: it stalls until done and reports status 1, and the
+    // running result is untouched (the accelerator itself ignores a
+    // start written while busy).
+    //
+    // The status is decided on the mmat's FIRST cycle in MEM and
+    // latched in mmat_busy_seen: 0 means "I launched it", 1 means "it
+    // was already busy". That latch is also what the MEM forwarding
+    // mux (mem_wb_data, above) reports while the mmat is stalled.
+    // done is deliberately NOT consulted until launched/busy_seen is
+    // set: done stays 1 from a previous run after the unit goes idle,
+    // so a stale done must never let a fresh mmat skip its launch.
+    wire        accel_busy, accel_done;
+    wire [31:0] accel_read_data;
+    reg         mmat_launched;   // this mmat already fired its launch
+    reg         mmat_busy_seen;  // this mmat arrived while unit was busy
+
+    wire mmat_launch_pulse = mem_is_mmat && !mmat_launched &&
+                             !mmat_busy_seen && !accel_busy;
+    assign mmat_stall = mem_is_mmat &&
+                        !((mmat_launched || mmat_busy_seen) && accel_done);
+
+    matmul_accel u_accel (
+        .clk(clk),
+        .rst(rst),
+        .addr(mem_is_mmat ? 32'h80000000 : mem_alu_result),
+        .write_data(mem_is_mmat ? 32'd1 : mem_write_data),
+        .mem_write((mem_mem_write && is_accel) || mmat_launch_pulse),
+        .mem_read(mem_mem_read && is_accel),
+        .read_data(accel_read_data),
+        .busy(accel_busy),
+        .done(accel_done),
+        .ops()
+    );
+
+    // Loads from the accelerator window read the accelerator, not the
+    // D-cache. (Stores to the window never read, so the mux only
+    // matters for loads; mmat never reads either.)
+    wire [31:0] dmem_read_data = is_accel ? accel_read_data :
+                                            dcache_read_data;
+
+    always @(posedge clk) begin
+        if (rst) begin
+            mmat_launched  <= 1'b0;
+            mmat_busy_seen <= 1'b0;
+        end else if (mem_is_mmat) begin
+            if (mmat_launch_pulse)
+                mmat_launched <= 1'b1;
+            else if (accel_busy && !mmat_launched && !mmat_busy_seen)
+                mmat_busy_seen <= 1'b1;
+            // The mmat advances this edge (stall is low): clear both
+            // latches so the next mmat starts clean.
+            if (!mmat_stall) begin
+                mmat_launched  <= 1'b0;
+                mmat_busy_seen <= 1'b0;
+            end
+        end else begin
+            mmat_launched  <= 1'b0;
+            mmat_busy_seen <= 1'b0;
+        end
+    end
+
     // ---- MEM/WB register ---------------------------------------------------
     mem_wb_reg u_mem_wb (
-        .clk(clk), .rst(rst), .stall(1'b0), .flush(dcache_stall),
-        // bubble MEM/WB on a load miss: the load's data is not valid
-        // yet, and it must not write back a wrong value
+        .clk(clk), .rst(rst), .stall(1'b0), .flush(wide_stall),
+        // bubble MEM/WB on a load miss or an mmat stall: the data is
+        // not valid yet, and it must not write back a wrong value
         .reg_write_in(mem_reg_write), .result_src_in(mem_result_src),
+        .is_mmat_in(mem_is_mmat),
+        .mmat_status_in(mmat_busy_seen),
         .read_data_in(dmem_read_data), .alu_result_in(mem_alu_result),
         .imm_in(mem_imm), .rd_in(mem_rd), .pc_plus4_in(mem_pc_plus4),
         .reg_write_out(mem_wb_reg_write_int),
         .result_src_out(wb_result_src),
+        .is_mmat_out(wb_is_mmat),
+        .mmat_status_out(wb_mmat_status),
         .read_data_out(wb_read_data), .alu_result_out(wb_alu_result),
         .imm_out(wb_imm), .rd_out(mem_wb_rd_int),
         .pc_plus4_out(wb_pc_plus4)
