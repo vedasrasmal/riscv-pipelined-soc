@@ -3,6 +3,61 @@
 Every non-obvious choice in this build, with its reasoning, so a reader
 sees thinking, not copying. Newest entries first.
 
+## Day 7 — UART TX, standalone module (8 Dec 2026)
+
+- **The transmitter is a standalone module first; the CPU wiring
+  comes tomorrow.** `rtl/uart_tx.v` is wired to nothing yet — no CPU,
+  cache, accelerator, assembler or existing testbench changes in
+  this push, so the full-CPU test still runs 1232/1232 untouched.
+  Day 8 wires it into MEM (with the SPI stub and the cleaned-up
+  address decode); Day 9 is the end-to-end demo. SPI is the named
+  scope cut if GATE prep squeezes.
+- **Same bus style as the accelerator, on purpose.** `clk`,
+  synchronous active-high `rst`, 32-bit `addr` (only `addr[7:0]`
+  decoded), `write_data`, `mem_write`, `mem_read`, combinational
+  `read_data`, plus `tx` and `busy`. The Day 8 wiring copies the
+  Day 6 pattern with an `is_uart` decode, so the module's interface
+  is the accelerator's interface with different registers.
+- **Register map: TX_DATA 0x00 (write-only), STATUS 0x04
+  (read-only).** STATUS bit 0 = `busy`, bit 1 = `tx_done`, latched
+  since the last byte finished (cleared by starting a new byte, and
+  by reset). TX_DATA reads 0; unmapped offsets read 0 and ignore
+  writes. Only word accesses are decoded — the driver must use
+  SW/LW, exactly as for the accelerator.
+- **Frame: standard 8N1** — 1 start bit (0), 8 data bits LSB first,
+  1 stop bit (1), line idle high. No parity, no flow control in v1.
+- **Bit timing is 10 cycles per bit in simulation, parameterised
+  (`BIT_CYCLES`), and is NOT a baud rate.** The SoC has no baud
+  clock and no real UART clock in simulation, so no baud figure is
+  claimed anywhere — not 115200, not any other number. A frame is
+  10 bits x 10 cycles = 100 cycles; measured in the testbench as
+  1,000 ns at a 10 ns clock.
+- **Write-while-busy is ignored, copied from the accelerator's
+  start-while-busy rule.** A write to TX_DATA while a byte is being
+  sent leaves the running byte untouched — the driver polls STATUS
+  bit 0 first, exactly as the `mmat` driver polls the accelerator.
+  A write while idle latches the byte, clears `tx_done`, sets
+  `busy`, and drives the start bit on that same clock edge.
+- **Address-map decision, fixed now, wired on Day 8:** UART window
+  base `0x40000000` (`addr[31:28] == 4'h4`); SPI stub base
+  `0x50000000` (`4'h5`), reserved here, not built here. The UART
+  window must be gated off from data_mem and the D-cache exactly
+  like the accelerator window is, and the MEM read mux must pick
+  UART data for UART-window loads — a D-cache must never cache
+  UART STATUS, for the same staleness reason as the accelerator's
+  C rows.
+- **Verification: 69/69 on the new testbench**
+  (`tb/uart_tx_tb.v`): 0x41 ('A'), 0x00 and 0xFF, every frame bit
+  sampled at mid-bit (start 0, data LSB-first, stop 1); write-while-
+  busy ignored with the running 0x55 frame uncorrupted; STATUS
+  busy=1/done=0 mid-frame and busy=0/done=1 after; unmapped
+  offsets and TX_DATA read 0; reset mid-byte returns the line idle
+  and clears busy/done, and 0x5A transmits correctly afterwards.
+  All older suites still pass unchanged: pipeline regs 23/23,
+  I-cache 139/139, D-cache 201/201, matmul standalone 245/245,
+  full CPU 1232/1232, mmat CPU 17/17.
+- **Phase 5 has started.** Next: Day 8 wires UART into MEM.
+
 ## Day 6 — custom matmul instruction (7 Dec 2026)
 
 - **The plan's phrase hid a real problem: two 4x4 int8 matrices are
