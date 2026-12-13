@@ -31,6 +31,13 @@
 //         the pipe the same wide way a load miss does, until the
 //         accelerator reports done; rd gets the launch status
 //         (0 = launched and done, 1 = ignored, unit was busy).
+//         Day 8 completes the address decode: the UART transmitter
+//         lives at 0x40000000 (TX_DATA/STATUS, driver polls STATUS
+//         bit 0 before each SW) and 0x50000000 is the reserved SPI
+//         window -- a stub in v1 (reads 0, writes ignored; SPI is
+//         the named scope cut). Every peripheral window bypasses
+//         the D-cache and data_mem for the same staleness reason
+//         as the accelerator: STATUS must never be cached.
 //   WB  : write-back mux (ALU result / loaded data / PC+4 / immediate),
 //         plus the mmat status when the instruction in WB is an mmat.
 //
@@ -68,7 +75,9 @@ module riscv_cpu_pipelined #(
     output wire [31:0] icache_hits,   // I-cache hit count (fetch presentations)
     output wire [31:0] icache_misses, // I-cache miss count (fetch presentations)
     output wire [31:0] dcache_hits,   // D-cache hit count (load presentations)
-    output wire [31:0] dcache_misses  // D-cache miss count (load presentations)
+    output wire [31:0] dcache_misses, // D-cache miss count (load presentations)
+    output wire        uart_tx_line,  // UART serial line, idle high (Day 8)
+    output wire        uart_busy      // 1 while a byte is being sent
 );
 
     // ---- program counter ---------------------------------------------------
@@ -436,21 +445,27 @@ module riscv_cpu_pipelined #(
     // (read_word) is the refill source — its extended read_data cannot
     // give the whole word back, so that port is left unconnected here.
     //
-    // Accelerator window (Day 6): an access whose address is in
-    // 0x80000000-0x8FFFFFFF goes to the matmul accelerator, NOT to
-    // data_mem or the D-cache. The D-cache must never see these
-    // addresses — a cached C row would go stale the moment the
-    // accelerator writes a new result — so both are gated off here
-    // and the read mux below selects the accelerator's data instead.
+    // Peripheral windows (Day 6 accelerator, Day 8 UART + SPI stub):
+    // one decode on addr[31:28] selects the device, and every window
+    // bypasses data_mem and the D-cache. The D-cache must never see
+    // these addresses -- a cached C row or UART STATUS would go
+    // stale the moment the device changes state -- so both are gated
+    // off with is_periph and the read mux below selects the device.
+    //   4'h8  matmul accelerator  0x80000000
+    //   4'h4  UART transmitter    0x40000000
+    //   4'h5  SPI (stub, v1)      0x50000000 -- reads 0, writes ignored
     wire        is_accel = (mem_alu_result[31:28] == 4'h8);
+    wire        is_uart  = (mem_alu_result[31:28] == 4'h4);
+    wire        is_spi   = (mem_alu_result[31:28] == 4'h5);
+    wire        is_periph = is_accel || is_uart || is_spi;
     wire [31:0] dmem_raw_word;
     data_mem u_dmem (
         .clk(clk),
         .addr(mem_alu_result),
         .write_data(mem_write_data),
         .funct3(mem_funct3),
-        .mem_write(mem_mem_write && !is_accel),
-        .mem_read(mem_mem_read && !is_accel),
+        .mem_write(mem_mem_write && !is_periph),
+        .mem_read(mem_mem_read && !is_periph),
         .read_word(dmem_raw_word)
     );
 
@@ -461,8 +476,8 @@ module riscv_cpu_pipelined #(
         .addr(mem_alu_result),
         .write_data(mem_write_data),
         .funct3(mem_funct3),
-        .mem_write(mem_mem_write && !is_accel),
-        .mem_read(mem_mem_read && !is_accel),
+        .mem_write(mem_mem_write && !is_periph),
+        .mem_read(mem_mem_read && !is_periph),
         .refill_word(dmem_raw_word),
         .read_data(dcache_read_data),
         .hit(dcache_hit),
@@ -513,10 +528,32 @@ module riscv_cpu_pipelined #(
         .ops()
     );
 
-    // Loads from the accelerator window read the accelerator, not the
-    // D-cache. (Stores to the window never read, so the mux only
-    // matters for loads; mmat never reads either.)
+    // ---- UART transmitter (MEM stage, Day 8) ------------------------------
+    // Same bus style as the accelerator: the driver polls STATUS
+    // (0x04, bit 0 = busy) with LW and writes each byte to TX_DATA
+    // (0x00) with SW. A write while busy is ignored by the module
+    // itself, so no pipeline stall is needed here -- unlike mmat,
+    // sending a byte is fire-and-poll, not launch-and-wait. The
+    // serial line leaves the SoC as uart_tx_line.
+    wire [31:0] uart_read_data;
+    uart_tx u_uart (
+        .clk(clk),
+        .rst(rst),
+        .addr(mem_alu_result),
+        .write_data(mem_write_data),
+        .mem_write(mem_mem_write && is_uart),
+        .mem_read(mem_mem_read && is_uart),
+        .read_data(uart_read_data),
+        .tx(uart_tx_line),
+        .busy(uart_busy)
+    );
+
+    // Loads from a peripheral window read that device, not the
+    // D-cache. The SPI stub reads 0 (no module in v1). Stores never
+    // read, so the mux only matters for loads; mmat never reads.
     wire [31:0] dmem_read_data = is_accel ? accel_read_data :
+                                 is_uart  ? uart_read_data :
+                                 is_spi   ? 32'd0 :
                                             dcache_read_data;
 
     always @(posedge clk) begin
