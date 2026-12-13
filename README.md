@@ -20,21 +20,24 @@ the pipeline is built from.
 | Direct-mapped D-cache (64 lines x 1 word, 256 B, write-through, no-write-allocate, load counters) | Done — load miss costs one bubble, loop hit rate measured, see below |
 | 4x4 matrix-multiply accelerator (memory-mapped, int8 + ReLU) | Done — standalone module + testbench, 4-cycle latency measured, see below |
 | Custom matmul instruction (custom-0 opcode 0x0B) | Done — launch-and-wait `mmat`, status in rd, 17/17 checks pass, see below |
-| UART TX (standalone module, 8N1, 10 cycles/bit in simulation) | Done — standalone module + testbench, 69/69 checks pass, see below |
-| SPI master, SoC top level | Planned |
+| UART TX (8N1, 10 cycles/bit in simulation) | Done — standalone 69/69, wired into MEM at 0x40000000 on Day 8, CPU test 13/13, see below |
+| SPI master | Stub — window reserved at 0x50000000 (reads 0, writes ignored); SPI is the named scope cut |
 | End-to-end demo: tiny MLP inference on the accelerator | Planned |
 
 Phase 3 (caches) is done — I-cache (Day 3) and D-cache (Day 4). Phase 4
 (accelerator) is done — the accelerator module (Day 5) and the custom
 matmul instruction wiring it to the CPU (Day 6). Phase 5 (peripherals)
-has started — the UART TX module (Day 7, standalone; CPU wiring on
-Day 8).
+is done as scoped — the UART TX module (Day 7, standalone) wired into
+MEM with the SPI stub and cleaned-up address decode (Day 8). Next is
+the end-to-end demo (Day 9).
 
 ## What is in this repo
 
-- `rtl/` — Verilog sources. `uart_tx.v` is the Day 7 work (standalone
-  UART transmitter, 8N1, TX_DATA 0x00 / STATUS 0x04, reserved window
-  base 0x40000000 — not wired to the CPU yet); `riscv_cpu_pipelined.v` is where the Day 6
+- `rtl/` — Verilog sources. `uart_tx.v` is the Day 7 work (UART
+  transmitter, 8N1, TX_DATA 0x00 / STATUS 0x04), wired into MEM at
+  0x40000000 on Day 8 alongside the SPI stub window at 0x50000000 and
+  the single `is_periph` decode in `riscv_cpu_pipelined.v`, which is
+  also where the Day 6
   work lives (the accelerator at 0x80000000, the `mmat` launch and stall,
   the `is_mmat` bit through the pipeline registers);
   `matmul_accel.v` is the Day 5 work (memory-mapped 4x4 int8 matmul
@@ -61,7 +64,12 @@ Day 8).
   forwarded to the very next instruction, and the measured MEM
   occupancy of 16 cycles. There is no differential check for this
   program — the single-cycle CPU has no accelerator.
-  `tb/uart_tx_tb.v` tests the UART transmitter on its own: 0x41, 0x00
+  `tb/uart_cpu_tb.v` tests the UART wired into the CPU
+  (`tb/prog_uart.asm`): the driver polls STATUS and sends 'H', 'i',
+  the testbench decodes the serial line itself, and the D-cache
+  counters (1 hit / 1 miss — the one plain RAM load) prove every
+  STATUS poll bypassed the cache; the SPI stub reads 0 and ignores
+  stores. `tb/uart_tx_tb.v` tests the UART transmitter on its own: 0x41, 0x00
   and 0xFF frames checked bit by bit at mid-bit, a write while busy
   ignored with the running byte uncorrupted, STATUS busy/done flags,
   unmapped offsets reading 0, and reset mid-byte returning the line
@@ -119,6 +127,11 @@ vvp sim/matmul_cpu_tb.vvp
 # write-while-busy ignored, STATUS flags, unmapped offsets, reset)
 iverilog -o sim/uart_tx_tb.vvp rtl/uart_tx.v tb/uart_tx_tb.v
 vvp sim/uart_tx_tb.vvp
+
+# UART wired into MEM (pipelined CPU: poll STATUS, send 'H' 'i', decode
+# the wire, SPI stub, D-cache bypass counters)
+iverilog -o sim/uart_cpu_tb.vvp rtl/*.v tb/uart_cpu_tb.v
+vvp sim/uart_cpu_tb.vvp
 ```
 
 Expected: the I-cache test prints a 63% hit rate (21 hits / 12 misses
@@ -131,7 +144,8 @@ with its loop's second pass at 8/8 hits), and both end in
 `MATMUL ACCEL TEST SUMMARY: 245/245 passed`,
 `PIPELINED CPU TEST SUMMARY: 1232/1232 passed` and
 `MMAT CPU TEST SUMMARY: 17/17 passed` and
-`UART TX TEST SUMMARY: 69/69 passed`, all ending in
+`UART TX TEST SUMMARY: 69/69 passed` and
+`UART CPU TEST SUMMARY: 13/13 passed`, all ending in
 `ALL TESTS PASSED`. The accelerator run also prints a measured
 start-to-done latency of 4 cycles on every case. The mmat run also
 prints the measured MEM occupancy of 16 cycles (6 + 6 + 4 — see

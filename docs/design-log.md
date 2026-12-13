@@ -3,6 +3,45 @@
 Every non-obvious choice in this build, with its reasoning, so a reader
 sees thinking, not copying. Newest entries first.
 
+## Day 8 — UART wired into MEM, SPI stub, cleaned-up decode (12 Dec 2026)
+
+- **One decode, three windows, one bypass rule.** MEM now decodes
+  `addr[31:28]` once: `4'h8` matmul accelerator (0x80000000), `4'h4`
+  UART (0x40000000), `4'h5` SPI stub (0x50000000). A single
+  `is_periph` gates data_mem and the D-cache off for all three, and
+  the read mux picks the device. The Day 6 `is_accel`-only gating is
+  gone — a UART STATUS cached in the D-cache would go stale exactly
+  like an accelerator C row, and the poll loop would never see busy
+  drop. The test proves the bypass with counters, not prose: after a
+  program full of STATUS polls, D-cache hits/misses are 1/1 — the
+  single plain RAM load, nothing else ever reached the cache.
+- **UART is fire-and-poll, not launch-and-wait.** Unlike `mmat`, a
+  TX_DATA store does not stall the pipe: the module itself ignores a
+  write while busy, so the driver polls STATUS bit 0 with LW before
+  each SW. The serial line and busy flag leave the SoC top as
+  `uart_tx_line` / `uart_busy`. Bit timing stays 10 cycles/bit in
+  simulation, parameterised — still no baud rate claimed.
+- **SPI is a stub, and says so.** The 0x50000000 window decodes and
+  reads 0, writes are ignored, there is no module behind it. SPI was
+  named the scope cut if GATE prep squeezed; reserving the window now
+  means a real master later drops in without moving any other
+  address. Nothing in the README or this log claims SPI works.
+- **Verification: 13/13 on the new testbench** (`tb/uart_cpu_tb.v`,
+  `tb/prog_uart.asm`): the testbench decodes the wire itself (8N1,
+  mid-bit sampling) and gets exactly 'H' then 'i' with correct stop
+  bits; STATUS reads back busy=0/tx_done=1, TX_DATA reads 0, the SPI
+  stub reads 0 before and after a store, a plain RAM store/load
+  still returns 42 through the new decode, D-cache counters are 1/1,
+  and the line idles high with busy=0 at the end. Program reaches
+  `end` in 250 cycles, most of them the two 100-cycle frames the
+  poll loops wait out. All older suites still pass unchanged:
+  pipeline regs 23/23, I-cache 139/139, D-cache 201/201, matmul
+  standalone 245/245, full CPU 1232/1232, mmat CPU 17/17, UART TX
+  standalone 69/69.
+- **Phase 5 is done as scoped** (UART in, SPI stubbed). Next: Day 9,
+  the end-to-end demo — tiny MLP inference on the accelerator with
+  results printed over the UART.
+
 ## Day 7 — UART TX, standalone module (8 Dec 2026)
 
 - **The transmitter is a standalone module first; the CPU wiring
