@@ -3,6 +3,60 @@
 Every non-obvious choice in this build, with its reasoning, so a reader
 sees thinking, not copying. Newest entries first.
 
+## Day 9 — end-to-end demo: matmul in, decimal out over UART (17 Dec 2026)
+
+- **One program exercises the whole SoC.** `tb/prog_demo.asm` stages
+  A and B into the accelerator window, launches the run with `mmat`,
+  reads the four C rows back, and prints them in decimal over the
+  UART, polling STATUS busy before every TX_DATA write. It prints a
+  header plus the 4x4 result — 57 bytes. This is one matmul+ReLU
+  layer end to end, not a multi-layer MLP, and the README says so.
+- **The expected stream is computed, not copied.** The testbench
+  recomputes C from A and B with its own signed matmul + ReLU +
+  saturation, formats the expected bytes with division/modulo, and
+  compares them against the bytes it decodes off the wire. The
+  program converts decimal by repeated subtraction because the CPU
+  has no M extension and therefore no divide; two different
+  conversions agreeing on all 57 bytes is a real check, not a
+  transcription. The matrices were chosen to exercise the semantics:
+  six raw negatives ReLU to 0, one raw 135 saturates to 127, and the
+  rest span one, two and three digits.
+- **A real stack, in plain RAM.** `print_dec` calls `putc`, so it
+  pushes `ra` at the top of the 1 KiB data memory instead of parking
+  it in a spare register. That makes the D-cache counters a proof,
+  not a decoration: 16 hits / 1 miss — the 16 stack pops at one
+  address (first pop misses and hits on re-presentation, the other
+  15 hit) — while every STATUS poll and accelerator read bypassed
+  the cache, exactly as the Day 8 decode intends.
+- **Completion is judged on the wire, not on PC.** The first version
+  of the testbench waited for PC to reach the `end` label and
+  checked 56 of 57 bytes with the last frame still in flight: `end`
+  sits immediately before the `putc` subroutine, so fetch
+  speculatively passes through the end address on the final
+  `jal ra, putc` while the program still has a frame to send. The
+  testbench now waits for every expected byte to be decoded and the
+  transmitter to go idle, with a timeout so a hung program fails
+  instead of hanging the test.
+- **The demo found an assembler bug.** `tb/asm.py` parsed the shift
+  amount as a signed 5-bit immediate, rejecting every shift by 16 or
+  more; no earlier program shifted that far, so it never fired.
+  Extracting byte lanes 2 and 3 of a C row (`srli` by 16 and 24)
+  hit it immediately. The field is unsigned 0..31; the fix is one
+  argument, and the previously assembled hex files are byte-identical
+  after it.
+- **Measured:** 57 bytes on the wire, idle 6,201 cycles after reset —
+  5,700 of those are the 57 hundred-cycle frames (10 cycles/bit in
+  simulation, parameterised; still no baud rate claimed). `mmat`
+  status 0, C rows read back match the independently computed rows.
+- **Verification: 68/68 on the new testbench** (`tb/demo_e2e_tb.v`):
+  byte count, all 57 bytes individually, stop bit on every frame,
+  mmat status, four C rows, D-cache counters 16/1, line idle high
+  with busy=0 at the end. All older suites still pass unchanged:
+  pipeline regs 23/23, I-cache 139/139, D-cache 201/201, matmul
+  standalone 245/245, full CPU 1232/1232, mmat CPU 17/17, UART TX
+  standalone 69/69, UART CPU 13/13. SPI remains the named scope cut —
+  the stub window is untouched.
+
 ## Day 8 — UART wired into MEM, SPI stub, cleaned-up decode (12 Dec 2026)
 
 - **One decode, three windows, one bypass rule.** MEM now decodes

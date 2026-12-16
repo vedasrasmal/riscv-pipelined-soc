@@ -22,14 +22,16 @@ the pipeline is built from.
 | Custom matmul instruction (custom-0 opcode 0x0B) | Done — launch-and-wait `mmat`, status in rd, 17/17 checks pass, see below |
 | UART TX (8N1, 10 cycles/bit in simulation) | Done — standalone 69/69, wired into MEM at 0x40000000 on Day 8, CPU test 13/13, see below |
 | SPI master | Stub — window reserved at 0x50000000 (reads 0, writes ignored); SPI is the named scope cut |
-| End-to-end demo: tiny MLP inference on the accelerator | Planned |
+| End-to-end demo (stage A/B, `mmat`, print C in decimal over UART) | Done — 68/68 checks pass, 57 bytes verified on the wire, see below |
 
 Phase 3 (caches) is done — I-cache (Day 3) and D-cache (Day 4). Phase 4
 (accelerator) is done — the accelerator module (Day 5) and the custom
 matmul instruction wiring it to the CPU (Day 6). Phase 5 (peripherals)
 is done as scoped — the UART TX module (Day 7, standalone) wired into
-MEM with the SPI stub and cleaned-up address decode (Day 8). Next is
-the end-to-end demo (Day 9).
+MEM with the SPI stub and cleaned-up address decode (Day 8). Day 9
+closes the loop: one program stages two matrices, launches the
+accelerator with `mmat`, reads the result back, and prints it over
+the UART. The one named scope cut that remains is SPI.
 
 ## What is in this repo
 
@@ -49,8 +51,17 @@ the end-to-end demo (Day 9).
   Day 1; the other seven files are the verified single-cycle baseline.
 - `tb/` — self-checking testbenches, plus the assembler (`asm.py`) and
   the test programs (`.asm` + `.hex`; four differential programs plus
-  `prog_matmul` for the custom instruction). Every check prints PASS
+  `prog_matmul` for the custom instruction, `prog_uart` for the UART
+  in MEM, and `prog_demo` for the end-to-end demo). Every check prints PASS
   or FAIL, and the run ends non-zero (`$fatal`) if anything fails.
+  `tb/demo_e2e_tb.v` runs the Day 9 demo (`tb/prog_demo.asm`): the
+  program stages A/B, launches `mmat`, reads C back, and prints it in
+  decimal over the UART (repeated subtraction — no M extension). The
+  testbench recomputes C from A and B itself, formats the expected
+  byte stream with its own division/modulo conversion, decodes the
+  wire, and compares all 57 bytes; the D-cache counters (16 hits /
+  1 miss — the print routine's stack pops, nothing else) prove every
+  STATUS poll and accelerator read bypassed the cache.
   `tb/matmul_accel_tb.v` tests the accelerator on its own: 32 cases
   (8 directed + 24 random) against a Python golden model
   (`tb/gen_matmul_vectors.py`, which writes the
@@ -132,6 +143,12 @@ vvp sim/uart_tx_tb.vvp
 # the wire, SPI stub, D-cache bypass counters)
 iverilog -o sim/uart_cpu_tb.vvp rtl/*.v tb/uart_cpu_tb.v
 vvp sim/uart_cpu_tb.vvp
+
+# End-to-end demo (pipelined CPU: stage A/B, mmat, print C in decimal
+# over the UART; testbench recomputes C and the expected byte stream
+# itself and compares all 57 bytes off the wire)
+iverilog -o sim/demo_e2e_tb.vvp rtl/*.v tb/demo_e2e_tb.v
+vvp sim/demo_e2e_tb.vvp
 ```
 
 Expected: the I-cache test prints a 63% hit rate (21 hits / 12 misses
@@ -145,8 +162,21 @@ with its loop's second pass at 8/8 hits), and both end in
 `PIPELINED CPU TEST SUMMARY: 1232/1232 passed` and
 `MMAT CPU TEST SUMMARY: 17/17 passed` and
 `UART TX TEST SUMMARY: 69/69 passed` and
-`UART CPU TEST SUMMARY: 13/13 passed`, all ending in
-`ALL TESTS PASSED`. The accelerator run also prints a measured
+`UART CPU TEST SUMMARY: 13/13 passed` and
+`DEMO E2E TEST SUMMARY: 68/68 passed`, all ending in
+`ALL TESTS PASSED`. The demo's 57 bytes on the wire are
+
+```
+C = relu(A*B)
+7 0 15 23
+116 98 0 101
+0 9 38 0
+94 0 0 127
+```
+
+and the wire is idle 6,201 cycles after reset — 5,700 of them the 57
+hundred-cycle frames themselves (10 cycles/bit in simulation; no
+baud rate claimed). The accelerator run also prints a measured
 start-to-done latency of 4 cycles on every case. The mmat run also
 prints the measured MEM occupancy of 16 cycles (6 + 6 + 4 — see
 `docs/design-log.md` for why the busy launch is 4, not 5). The CPU run also prints the
