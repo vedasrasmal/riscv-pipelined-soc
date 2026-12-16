@@ -173,7 +173,10 @@ def assemble(lines):
             # 0100000 for SRAI), imm[4:0] is the shift amount.
             f3, f7bit = SHIFT_OPS[op]
             rd, rs1 = reg(args[0]), reg(args[1])
-            shamt = imm(args[2], 5)
+            # The shift amount is an unsigned 5-bit field (0..31),
+            # not a signed immediate — parsing it signed rejected
+            # every shift by 16 or more (found by prog_demo, Day 9).
+            shamt = imm(args[2], 5, unsigned=True)
             imm12 = ((f7bit << 5) << 5) | shamt
             words.append((pc, enc_i(imm12, rs1, f3, rd, OP_I), src))
         elif op in LOAD_OPS:
