@@ -3,6 +3,42 @@
 Every non-obvious choice in this build, with its reasoning, so a reader
 sees thinking, not copying. Newest entries first.
 
+## Day 10 — SPI master standalone, mode 0 (18 Dec 2026)
+
+- **SPI stops being only a stub window, in the same order UART did.**
+  Day 7 proved the UART transmitter standalone and Day 8 wired it
+  into MEM; Day 10 proves the SPI master standalone (`rtl/spi_master.v`)
+  and leaves the 0x50000000 MEM window as the Day 8 stub until the
+  wiring step. The CPU, its decode and every older testbench are
+  untouched, so this is one tested part, not a datapath change.
+- **Mode 0 only, stated plainly.** CPOL=0, CPHA=0: sclk idles low,
+  cs_n idles high, mosi presents the MSB on the start edge, miso is
+  sampled on rising sclk and mosi advances on falling sclk, MSB
+  first, one byte per cs_n assertion. No CPOL/CPHA configuration and
+  no multi-byte framing in v1 — a configurable master would be
+  surface area nothing in this SoC can exercise yet.
+- **Same register discipline as the UART.** TXRX at 0x00 (write starts
+  a transfer, read returns the last received byte), STATUS at 0x04
+  (busy/done), unmapped offsets read 0 and ignore writes, a write
+  while busy is ignored with the running byte untouched, and the
+  received byte only lands in TXRX when the transfer completes, so a
+  mid-transfer read never sees a half-shifted value.
+- **The testbench slave uses the opposite edges.** It changes miso on
+  falling sclk and captures mosi on rising sclk, so a master sampling
+  or shifting on the wrong edge fails instead of agreeing with
+  itself. Measured: 80 cycles per byte with cs_n low (16 half-periods
+  x 5 cycles, parameterised `HALF_CYCLES` — a simulation divider, no
+  SPI clock rate claimed), exactly 8 rising edges per transfer.
+- **Verification: 32/32 on the new testbench** (`tb/spi_master_tb.v`):
+  reset/idle pin states, full-duplex exchanges 0xA5/0x3C, 0x00/0xFF
+  and 0xFF/0x00, STATUS flags, write-while-busy, unmapped offsets,
+  mem_read gating, reset mid-transfer and working again after it.
+  All older suites still pass unchanged: pipeline regs 23/23, I-cache
+  139/139, D-cache 201/201, matmul standalone 245/245, full CPU
+  1232/1232, mmat CPU 17/17, UART TX standalone 69/69, UART CPU
+  13/13, demo 68/68. Next: wire the master into MEM at 0x50000000 in
+  place of the stub, with a CPU program driving it.
+
 ## Day 9 — end-to-end demo: matmul in, decimal out over UART (17 Dec 2026)
 
 - **One program exercises the whole SoC.** `tb/prog_demo.asm` stages

@@ -21,7 +21,7 @@ the pipeline is built from.
 | 4x4 matrix-multiply accelerator (memory-mapped, int8 + ReLU) | Done — standalone module + testbench, 4-cycle latency measured, see below |
 | Custom matmul instruction (custom-0 opcode 0x0B) | Done — launch-and-wait `mmat`, status in rd, 17/17 checks pass, see below |
 | UART TX (8N1, 10 cycles/bit in simulation) | Done — standalone 69/69, wired into MEM at 0x40000000 on Day 8, CPU test 13/13, see below |
-| SPI master | Stub — window reserved at 0x50000000 (reads 0, writes ignored); SPI is the named scope cut |
+| SPI master (mode 0, MSB first, 8-bit) | Standalone module done — 32/32 checks pass, 80 cycles/byte measured; MEM window at 0x50000000 is still the Day 8 stub until it is wired in |
 | End-to-end demo (stage A/B, `mmat`, print C in decimal over UART) | Done — 68/68 checks pass, 57 bytes verified on the wire, see below |
 
 Phase 3 (caches) is done — I-cache (Day 3) and D-cache (Day 4). Phase 4
@@ -31,11 +31,16 @@ is done as scoped — the UART TX module (Day 7, standalone) wired into
 MEM with the SPI stub and cleaned-up address decode (Day 8). Day 9
 closes the loop: one program stages two matrices, launches the
 accelerator with `mmat`, reads the result back, and prints it over
-the UART. The one named scope cut that remains is SPI.
+the UART. Day 10 builds the SPI master as a standalone module (mode 0,
+MSB first, full-duplex byte exchange checked against a behavioural
+slave in the testbench); wiring it into MEM in place of the Day 8
+stub at 0x50000000 is the next step, so the CPU still sees the stub.
 
 ## What is in this repo
 
-- `rtl/` — Verilog sources. `uart_tx.v` is the Day 7 work (UART
+- `rtl/` — Verilog sources. `spi_master.v` is the Day 10 work (SPI
+  master, mode 0, TXRX 0x00 / STATUS 0x04, not yet wired into MEM);
+  `uart_tx.v` is the Day 7 work (UART
   transmitter, 8N1, TX_DATA 0x00 / STATUS 0x04), wired into MEM at
   0x40000000 on Day 8 alongside the SPI stub window at 0x50000000 and
   the single `is_periph` decode in `riscv_cpu_pipelined.v`, which is
@@ -75,6 +80,13 @@ the UART. The one named scope cut that remains is SPI.
   forwarded to the very next instruction, and the measured MEM
   occupancy of 16 cycles. There is no differential check for this
   program — the single-cycle CPU has no accelerator.
+  `tb/spi_master_tb.v` tests the SPI master on its own against a
+  behavioural mode-0 slave that changes miso on falling sclk and
+  captures mosi on rising sclk: full-duplex exchanges (0xA5/0x3C,
+  0x00/0xFF, 0xFF/0x00), exactly 8 rising edges with cs_n low
+  throughout, a measured 80-cycle transfer (16 half-periods x 5
+  cycles — a simulation divider, no SPI clock rate claimed), a write
+  while busy ignored, unmapped offsets, and reset mid-transfer.
   `tb/uart_cpu_tb.v` tests the UART wired into the CPU
   (`tb/prog_uart.asm`): the driver polls STATUS and sends 'H', 'i',
   the testbench decodes the serial line itself, and the D-cache
@@ -144,6 +156,11 @@ vvp sim/uart_tx_tb.vvp
 iverilog -o sim/uart_cpu_tb.vvp rtl/*.v tb/uart_cpu_tb.v
 vvp sim/uart_cpu_tb.vvp
 
+# SPI master only (standalone: mode-0 slave in the testbench,
+# full-duplex exchanges, write-while-busy ignored, reset mid-transfer)
+iverilog -o sim/spi_master_tb.vvp rtl/spi_master.v tb/spi_master_tb.v
+vvp sim/spi_master_tb.vvp
+
 # End-to-end demo (pipelined CPU: stage A/B, mmat, print C in decimal
 # over the UART; testbench recomputes C and the expected byte stream
 # itself and compares all 57 bytes off the wire)
@@ -163,7 +180,8 @@ with its loop's second pass at 8/8 hits), and both end in
 `MMAT CPU TEST SUMMARY: 17/17 passed` and
 `UART TX TEST SUMMARY: 69/69 passed` and
 `UART CPU TEST SUMMARY: 13/13 passed` and
-`DEMO E2E TEST SUMMARY: 68/68 passed`, all ending in
+`DEMO E2E TEST SUMMARY: 68/68 passed` and
+`SPI MASTER TEST SUMMARY: 32/32 passed`, all ending in
 `ALL TESTS PASSED`. The demo's 57 bytes on the wire are
 
 ```
