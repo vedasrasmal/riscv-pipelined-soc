@@ -2,18 +2,18 @@
 // spi_master.v — SPI master, mode 0, 8-bit transfers, MSB first
 // RV32I pipelined SoC (Vedas Rasmal, GHRCEM Pune)
 //
-// Day 10 proves the master on its own, exactly as Day 7 proved the UART
-// transmitter before Day 8 wired it into MEM. The 0x50000000 window has
-// been reserved (stub: reads 0, writes ignored) since Day 8; wiring
-// this module into MEM in place of the stub is the next step, not this
-// one, so the CPU and its testbenches are untouched here. Same bus
+// Day 10 proved the master on its own, exactly as Day 7 proved the UART
+// transmitter before Day 8 wired it into MEM. Day 11 wires it into MEM
+// at 0x50000000 (reserved as a stub since Day 8) in
+// riscv_cpu_pipelined.v, gated by is_spi, with the pins leaving the SoC
+// as spi_sclk / spi_mosi / spi_miso / spi_cs_n / spi_busy. Same bus
 // style as uart_tx.v / matmul_accel.v so that wiring is a copy of the
 // Day 8 pattern: clk, synchronous active-high rst, 32-bit addr (only
 // addr[7:0] decoded), 32-bit write_data, mem_write, mem_read, 32-bit
 // read_data, plus the SPI pins sclk / mosi / miso / cs_n and busy.
 //
 // Register map — offsets inside the SPI window (base 0x50000000,
-// reserved on Day 8; only addr[7:0] decoded here):
+// reserved on Day 8, wired in on Day 11; only addr[7:0] decoded here):
 //   0x00  TXRX   — write a byte to start a transfer (only
 //                  write_data[7:0] used); read returns the byte
 //                  received during the last completed transfer

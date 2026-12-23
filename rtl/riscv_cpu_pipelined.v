@@ -33,9 +33,10 @@
 //         (0 = launched and done, 1 = ignored, unit was busy).
 //         Day 8 completes the address decode: the UART transmitter
 //         lives at 0x40000000 (TX_DATA/STATUS, driver polls STATUS
-//         bit 0 before each SW) and 0x50000000 is the reserved SPI
-//         window -- a stub in v1 (reads 0, writes ignored; SPI is
-//         the named scope cut). Every peripheral window bypasses
+//         bit 0 before each SW) and 0x50000000 was reserved for SPI.
+//         Day 11 wires the Day 10 SPI master (mode 0, TXRX/STATUS,
+//         driver polls STATUS bit 0 before each SW) into that window
+//         in place of the stub. Every peripheral window bypasses
 //         the D-cache and data_mem for the same staleness reason
 //         as the accelerator: STATUS must never be cached.
 //   WB  : write-back mux (ALU result / loaded data / PC+4 / immediate),
@@ -77,7 +78,12 @@ module riscv_cpu_pipelined #(
     output wire [31:0] dcache_hits,   // D-cache hit count (load presentations)
     output wire [31:0] dcache_misses, // D-cache miss count (load presentations)
     output wire        uart_tx_line,  // UART serial line, idle high (Day 8)
-    output wire        uart_busy      // 1 while a byte is being sent
+    output wire        uart_busy,     // 1 while a byte is being sent
+    output wire        spi_sclk,      // SPI clock, idle low, mode 0 (Day 11)
+    output wire        spi_mosi,      // SPI master out, MSB first
+    input  wire        spi_miso,      // SPI master in, sampled on rising sclk
+    output wire        spi_cs_n,      // SPI chip select, active low
+    output wire        spi_busy       // 1 while a transfer is running
 );
 
     // ---- program counter ---------------------------------------------------
@@ -445,7 +451,7 @@ module riscv_cpu_pipelined #(
     // (read_word) is the refill source — its extended read_data cannot
     // give the whole word back, so that port is left unconnected here.
     //
-    // Peripheral windows (Day 6 accelerator, Day 8 UART + SPI stub):
+    // Peripheral windows (Day 6 accelerator, Day 8 UART, Day 11 SPI):
     // one decode on addr[31:28] selects the device, and every window
     // bypasses data_mem and the D-cache. The D-cache must never see
     // these addresses -- a cached C row or UART STATUS would go
@@ -453,7 +459,7 @@ module riscv_cpu_pipelined #(
     // off with is_periph and the read mux below selects the device.
     //   4'h8  matmul accelerator  0x80000000
     //   4'h4  UART transmitter    0x40000000
-    //   4'h5  SPI (stub, v1)      0x50000000 -- reads 0, writes ignored
+    //   4'h5  SPI master          0x50000000 (Day 11, was the Day 8 stub)
     wire        is_accel = (mem_alu_result[31:28] == 4'h8);
     wire        is_uart  = (mem_alu_result[31:28] == 4'h4);
     wire        is_spi   = (mem_alu_result[31:28] == 4'h5);
@@ -548,12 +554,35 @@ module riscv_cpu_pipelined #(
         .busy(uart_busy)
     );
 
+    // ---- SPI master (MEM stage, Day 11) ----------------------------------
+    // The Day 10 standalone master, wired exactly like the UART: the
+    // driver polls STATUS (0x04, bit 0 = busy) with LW, writes each
+    // byte to TXRX (0x00) with SW, and reads the received byte back
+    // from TXRX once busy drops. A write while busy is ignored by the
+    // module itself, so no pipeline stall is needed -- fire-and-poll,
+    // not launch-and-wait. The pins leave the SoC as spi_*.
+    wire [31:0] spi_read_data;
+    spi_master u_spi (
+        .clk(clk),
+        .rst(rst),
+        .addr(mem_alu_result),
+        .write_data(mem_write_data),
+        .mem_write(mem_mem_write && is_spi),
+        .mem_read(mem_mem_read && is_spi),
+        .read_data(spi_read_data),
+        .sclk(spi_sclk),
+        .mosi(spi_mosi),
+        .miso(spi_miso),
+        .cs_n(spi_cs_n),
+        .busy(spi_busy)
+    );
+
     // Loads from a peripheral window read that device, not the
-    // D-cache. The SPI stub reads 0 (no module in v1). Stores never
-    // read, so the mux only matters for loads; mmat never reads.
+    // D-cache. Stores never read, so the mux only matters for loads;
+    // mmat never reads.
     wire [31:0] dmem_read_data = is_accel ? accel_read_data :
                                  is_uart  ? uart_read_data :
-                                 is_spi   ? 32'd0 :
+                                 is_spi   ? spi_read_data :
                                             dcache_read_data;
 
     always @(posedge clk) begin

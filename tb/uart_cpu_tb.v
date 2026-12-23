@@ -4,7 +4,7 @@
 //
 // Runs tb/prog_uart.asm on the pipelined CPU ONLY. The program polls
 // STATUS, writes 'H' then 'i' to TX_DATA, reads STATUS/TX_DATA back,
-// probes the SPI stub window, and does one plain RAM store/load.
+// probes the SPI window, and does one plain RAM store/load.
 // This testbench decodes the serial line itself (8N1, 10 cycles/bit
 // in simulation, sampled at mid-bit — no baud rate claimed) and
 // checks:
@@ -12,7 +12,8 @@
 //     a 0 start bit and a 1 stop bit
 //   - x20 = 2 (STATUS after both bytes: busy=0, tx_done=1)
 //   - x21 = 0 (TX_DATA is write-only)
-//   - x22 = x23 = 0 (SPI stub reads 0, store there ignored)
+//   - x22 = x23 = 0 (SPI TXRX reads 0 before/during its first
+//     transfer; Day 11 wired the real master in place of the stub)
 //   - x25 = 42 (plain RAM still works through the cleaned-up decode)
 //   - D-cache counters = 1 hit / 1 miss: the ONLY load the cache may
 //     see is the RAM load (miss, then hit on re-presentation). Every
@@ -50,7 +51,9 @@ module uart_cpu_tb;
         .clk(clk), .rst(rst),
         .icache_hits(), .icache_misses(),
         .dcache_hits(dcache_hits), .dcache_misses(dcache_misses),
-        .uart_tx_line(tx_line), .uart_busy(tx_busy)
+        .uart_tx_line(tx_line), .uart_busy(tx_busy),
+        .spi_sclk(), .spi_mosi(), .spi_miso(1'b0),
+        .spi_cs_n(), .spi_busy()
     );
 
     always #5 clk = ~clk;
@@ -127,8 +130,8 @@ module uart_cpu_tb;
         $display("--- register read-backs ---");
         check32(pipe.u_regfile.regs[20], 32'd2,  "x20 STATUS busy=0 done=1");
         check32(pipe.u_regfile.regs[21], 32'd0,  "x21 TX_DATA write-only");
-        check32(pipe.u_regfile.regs[22], 32'd0,  "x22 SPI stub read = 0");
-        check32(pipe.u_regfile.regs[23], 32'd0,  "x23 SPI stub store ignored");
+        check32(pipe.u_regfile.regs[22], 32'd0,  "x22 SPI TXRX before = 0");
+        check32(pipe.u_regfile.regs[23], 32'd0,  "x23 SPI TXRX mid-transfer = 0");
         check32(pipe.u_regfile.regs[25], 32'd42, "x25 plain RAM load = 42");
 
         $display("--- decode / cache bypass ---");
