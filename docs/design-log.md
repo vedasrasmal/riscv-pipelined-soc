@@ -3,6 +3,36 @@
 Every non-obvious choice in this build, with its reasoning, so a reader
 sees thinking, not copying. Newest entries first.
 
+## Day 11 — SPI master wired into MEM (19 Dec 2026)
+
+- **The stub is gone.** The Day 10 master now sits in MEM at
+  0x50000000, gated by the existing `is_spi` decode, exactly the way
+  Day 8 wired the UART: driver polls STATUS bit 0 with LW, writes the
+  byte to TXRX with SW, reads the received byte back from TXRX. No
+  pipeline stall — a write while busy is ignored by the module, so
+  SPI is fire-and-poll like the UART, not launch-and-wait like
+  `mmat`. The pins leave the SoC as `spi_sclk` / `spi_mosi` /
+  `spi_miso` / `spi_cs_n` / `spi_busy`; older testbenches that never
+  touch SPI leave them unconnected, and the UART test ties miso low.
+- **The UART program's SPI probe changed meaning, not expectation.**
+  Its store to 0x50000000 used to be ignored by the stub; now it
+  starts a real transfer. TXRX still reads 0 before and during that
+  first transfer (the received byte only lands on completion), so
+  x22/x23 expectations are unchanged and only the comments moved.
+- **Verification: 21/21 on the new testbench** (`tb/spi_cpu_tb.v`,
+  program `tb/prog_spi.asm`, reached end in 212 cycles): two
+  full-duplex exchanges driven by the CPU (0xA5 out / 0x3C in, then
+  0x5A / 0x96) against the behavioural mode-0 slave, exactly 8 rising
+  sclk edges per transfer with cs_n low throughout, measured 80
+  cycles with cs_n low per transfer, STATUS/TXRX before and after,
+  unmapped offset read/write, plain RAM load, and D-cache counters
+  1 hit / 1 miss proving every STATUS/TXRX poll bypassed the cache.
+  All older suites still pass: pipeline regs 23/23, I-cache 139/139,
+  D-cache 201/201, matmul standalone 245/245, full CPU 1232/1232,
+  mmat CPU 17/17, UART TX standalone 69/69, UART CPU 13/13, SPI
+  standalone 32/32, demo 68/68. Phase 5 (peripherals) is complete
+  with no stub left.
+
 ## Day 10 — SPI master standalone, mode 0 (18 Dec 2026)
 
 - **SPI stops being only a stub window, in the same order UART did.**

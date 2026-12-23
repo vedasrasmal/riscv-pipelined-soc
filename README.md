@@ -21,7 +21,7 @@ the pipeline is built from.
 | 4x4 matrix-multiply accelerator (memory-mapped, int8 + ReLU) | Done — standalone module + testbench, 4-cycle latency measured, see below |
 | Custom matmul instruction (custom-0 opcode 0x0B) | Done — launch-and-wait `mmat`, status in rd, 17/17 checks pass, see below |
 | UART TX (8N1, 10 cycles/bit in simulation) | Done — standalone 69/69, wired into MEM at 0x40000000 on Day 8, CPU test 13/13, see below |
-| SPI master (mode 0, MSB first, 8-bit) | Standalone module done — 32/32 checks pass, 80 cycles/byte measured; MEM window at 0x50000000 is still the Day 8 stub until it is wired in |
+| SPI master (mode 0, MSB first, 8-bit) | Done — standalone 32/32, wired into MEM at 0x50000000 on Day 11, CPU test 21/21, 80 cycles/byte measured, see below |
 | End-to-end demo (stage A/B, `mmat`, print C in decimal over UART) | Done — 68/68 checks pass, 57 bytes verified on the wire, see below |
 
 Phase 3 (caches) is done — I-cache (Day 3) and D-cache (Day 4). Phase 4
@@ -33,16 +33,21 @@ closes the loop: one program stages two matrices, launches the
 accelerator with `mmat`, reads the result back, and prints it over
 the UART. Day 10 builds the SPI master as a standalone module (mode 0,
 MSB first, full-duplex byte exchange checked against a behavioural
-slave in the testbench); wiring it into MEM in place of the Day 8
-stub at 0x50000000 is the next step, so the CPU still sees the stub.
+slave in the testbench) and Day 11 wires it into MEM at 0x50000000 in
+place of the Day 8 stub: a CPU program polls STATUS, exchanges two
+bytes through TXRX against the testbench slave, and the D-cache
+counters prove every poll bypassed the cache. Phase 5 is now complete
+with no stub left — UART and SPI both live in MEM.
 
 ## What is in this repo
 
 - `rtl/` — Verilog sources. `spi_master.v` is the Day 10 work (SPI
-  master, mode 0, TXRX 0x00 / STATUS 0x04, not yet wired into MEM);
+  master, mode 0, TXRX 0x00 / STATUS 0x04), wired into MEM at
+  0x50000000 on Day 11 with the pins leaving the SoC as `spi_sclk` /
+  `spi_mosi` / `spi_miso` / `spi_cs_n` / `spi_busy`;
   `uart_tx.v` is the Day 7 work (UART
   transmitter, 8N1, TX_DATA 0x00 / STATUS 0x04), wired into MEM at
-  0x40000000 on Day 8 alongside the SPI stub window at 0x50000000 and
+  0x40000000 on Day 8 alongside the then-stub SPI window at 0x50000000 and
   the single `is_periph` decode in `riscv_cpu_pipelined.v`, which is
   also where the Day 6
   work lives (the accelerator at 0x80000000, the `mmat` launch and stall,
@@ -57,7 +62,8 @@ stub at 0x50000000 is the next step, so the CPU still sees the stub.
 - `tb/` — self-checking testbenches, plus the assembler (`asm.py`) and
   the test programs (`.asm` + `.hex`; four differential programs plus
   `prog_matmul` for the custom instruction, `prog_uart` for the UART
-  in MEM, and `prog_demo` for the end-to-end demo). Every check prints PASS
+  in MEM, `prog_spi` for the SPI master in MEM, and `prog_demo` for
+  the end-to-end demo). Every check prints PASS
   or FAIL, and the run ends non-zero (`$fatal`) if anything fails.
   `tb/demo_e2e_tb.v` runs the Day 9 demo (`tb/prog_demo.asm`): the
   program stages A/B, launches `mmat`, reads C back, and prints it in
@@ -87,12 +93,18 @@ stub at 0x50000000 is the next step, so the CPU still sees the stub.
   throughout, a measured 80-cycle transfer (16 half-periods x 5
   cycles — a simulation divider, no SPI clock rate claimed), a write
   while busy ignored, unmapped offsets, and reset mid-transfer.
-  `tb/uart_cpu_tb.v` tests the UART wired into the CPU
-  (`tb/prog_uart.asm`): the driver polls STATUS and sends 'H', 'i',
-  the testbench decodes the serial line itself, and the D-cache
-  counters (1 hit / 1 miss — the one plain RAM load) prove every
-  STATUS poll bypassed the cache; the SPI stub reads 0 and ignores
-  stores. `tb/uart_tx_tb.v` tests the UART transmitter on its own: 0x41, 0x00
+  `tb/spi_cpu_tb.v` tests the SPI master wired into the CPU
+  (`tb/prog_spi.asm`): the driver polls STATUS and exchanges 0xA5/0x3C
+  then 0x5A/0x96 through TXRX against the testbench's behavioural
+  mode-0 slave, exactly 8 rising sclk edges and a measured 80 cycles
+  with cs_n low per transfer, unmapped offsets, and D-cache counters
+  (1 hit / 1 miss — the one plain RAM load) proving every STATUS/TXRX
+  poll bypassed the cache. `tb/uart_cpu_tb.v` tests the UART wired
+  into the CPU (`tb/prog_uart.asm`): the driver polls STATUS and
+  sends 'H', 'i', the testbench decodes the serial line itself, and
+  the D-cache counters (1 hit / 1 miss — the one plain RAM load)
+  prove every STATUS poll bypassed the cache; SPI TXRX reads 0
+  before and during its first transfer. `tb/uart_tx_tb.v` tests the UART transmitter on its own: 0x41, 0x00
   and 0xFF frames checked bit by bit at mid-bit, a write while busy
   ignored with the running byte uncorrupted, STATUS busy/done flags,
   unmapped offsets reading 0, and reset mid-byte returning the line
@@ -152,7 +164,7 @@ iverilog -o sim/uart_tx_tb.vvp rtl/uart_tx.v tb/uart_tx_tb.v
 vvp sim/uart_tx_tb.vvp
 
 # UART wired into MEM (pipelined CPU: poll STATUS, send 'H' 'i', decode
-# the wire, SPI stub, D-cache bypass counters)
+# the wire, SPI TXRX probe, D-cache bypass counters)
 iverilog -o sim/uart_cpu_tb.vvp rtl/*.v tb/uart_cpu_tb.v
 vvp sim/uart_cpu_tb.vvp
 
@@ -160,6 +172,11 @@ vvp sim/uart_cpu_tb.vvp
 # full-duplex exchanges, write-while-busy ignored, reset mid-transfer)
 iverilog -o sim/spi_master_tb.vvp rtl/spi_master.v tb/spi_master_tb.v
 vvp sim/spi_master_tb.vvp
+
+# SPI master wired into MEM (pipelined CPU: poll STATUS, exchange
+# 0xA5/0x3C and 0x5A/0x96 through TXRX, D-cache bypass counters)
+iverilog -o sim/spi_cpu_tb.vvp rtl/*.v tb/spi_cpu_tb.v
+vvp sim/spi_cpu_tb.vvp
 
 # End-to-end demo (pipelined CPU: stage A/B, mmat, print C in decimal
 # over the UART; testbench recomputes C and the expected byte stream
@@ -181,7 +198,8 @@ with its loop's second pass at 8/8 hits), and both end in
 `UART TX TEST SUMMARY: 69/69 passed` and
 `UART CPU TEST SUMMARY: 13/13 passed` and
 `DEMO E2E TEST SUMMARY: 68/68 passed` and
-`SPI MASTER TEST SUMMARY: 32/32 passed`, all ending in
+`SPI MASTER TEST SUMMARY: 32/32 passed` and
+`SPI CPU TEST SUMMARY: 21/21 passed`, all ending in
 `ALL TESTS PASSED`. The demo's 57 bytes on the wire are
 
 ```
