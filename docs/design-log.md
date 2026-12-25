@@ -3,6 +3,53 @@
 Every non-obvious choice in this build, with its reasoning, so a reader
 sees thinking, not copying. Newest entries first.
 
+## Day 12 — 32-bit timer standalone (25 Dec 2026)
+
+- **A timer is the next peripheral, in the same order UART and SPI
+  were built.** Day 12 proves `rtl/timer.v` standalone and reserves
+  0x60000000 (the next free addr[31:28] nibble after accelerator
+  0x8, UART 0x4, SPI 0x5) for the wiring step, which is next: an
+  `is_timer` decode in MEM and the irq pin leaving the SoC. The CPU
+  and every older testbench are untouched, so this is one tested
+  part. A timer is what the SoC needs to time anything — UART/SPI
+  transfers, accelerator runs, delays without burning a known
+  number of NOPs — and its compare-match flag is the first
+  interrupt-shaped signal in the design.
+- **Poll first, irq pin ready.** There is no interrupt controller
+  yet, so v1 drivers poll STATUS bit 0; the maskable `irq` output
+  (`match & irq_enable`, combinational from the latched flag) exists
+  so the pin is ready when a controller arrives. Masking never
+  loses a match: STATUS still latches it, and unmasking later
+  raises irq immediately — checked in the testbench.
+- **Register discipline matches the other peripherals.** COUNT
+  0x00 (read running count, write sets it), CTRL 0x04 (enable /
+  auto_reload / irq_enable, readback included), COMPARE 0x08,
+  STATUS 0x0C (match write-1-to-clear, enable mirror), unmapped
+  offsets read 0 and ignore writes, `read_data` gated by `mem_read`.
+  COMPARE = 0 disables matching so enabling at COUNT = 0 cannot
+  match instantly; free-run wraps modulo 2^32.
+- **Timing is stated, not implied.** The match is evaluated on the
+  value COUNT already holds, so COUNT = 0 with COMPARE = N fires
+  N+1 edges after the enable write (N increments, then the match
+  cycle) — measured 11 cycles at COMPARE = 10. One-shot mode holds
+  COUNT at COMPARE and self-clears enable; auto_reload resets COUNT
+  to 0 on the match edge, a match every N+1 cycles (COUNT sequence
+  0..4 at COMPARE = 4, sampled by back-to-back reads one cycle
+  apart). A write to any mapped register freezes the timer for that
+  one cycle — the write wins — so COUNT writes and disabling are
+  exact even while running.
+- **Verification: 33/33 on the new testbench** (`tb/timer_tb.v`):
+  reset state, disabled freeze, one-shot measured timing, held
+  COUNT and self-cleared enable, write-0 vs write-1-to-clear, irq
+  masking and unmask-raises, auto-reload sequence, COMPARE = 0
+  free-run, exact COUNT write while enabled, 32-bit wraparound,
+  unmapped offsets, `mem_read` gating, reset mid-run and working
+  again. All older suites still pass: pipeline regs 23/23, I-cache
+  139/139, D-cache 201/201, matmul standalone 245/245, full CPU
+  1232/1232, mmat CPU 17/17, UART TX standalone 69/69, UART CPU
+  13/13, SPI standalone 32/32, SPI CPU 21/21, demo 68/68. Next:
+  wire the timer into MEM at 0x60000000.
+
 ## Day 11 — SPI master wired into MEM (19 Dec 2026)
 
 - **The stub is gone.** The Day 10 master now sits in MEM at

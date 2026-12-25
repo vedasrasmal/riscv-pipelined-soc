@@ -1,7 +1,7 @@
 # RV32I Pipelined SoC
 
 A 5-stage pipelined RV32I system-on-chip in Verilog, with direct-mapped
-caches, a memory-mapped 4x4 matrix-multiply accelerator, and UART/SPI
+caches, a memory-mapped 4x4 matrix-multiply accelerator, and UART/SPI/timer
 peripherals — built up from a verified single-cycle CPU.
 
 ## Status
@@ -23,6 +23,7 @@ the pipeline is built from.
 | UART TX (8N1, 10 cycles/bit in simulation) | Done — standalone 69/69, wired into MEM at 0x40000000 on Day 8, CPU test 13/13, see below |
 | SPI master (mode 0, MSB first, 8-bit) | Done — standalone 32/32, wired into MEM at 0x50000000 on Day 11, CPU test 21/21, 80 cycles/byte measured, see below |
 | End-to-end demo (stage A/B, `mmat`, print C in decimal over UART) | Done — 68/68 checks pass, 57 bytes verified on the wire, see below |
+| 32-bit timer (count/compare, one-shot + auto-reload, maskable irq) | Done standalone — 33/33 checks pass, COMPARE=10 fires in a measured 11 cycles; MEM wiring at 0x60000000 is next, see below |
 
 Phase 3 (caches) is done — I-cache (Day 3) and D-cache (Day 4). Phase 4
 (accelerator) is done — the accelerator module (Day 5) and the custom
@@ -37,11 +38,18 @@ slave in the testbench) and Day 11 wires it into MEM at 0x50000000 in
 place of the Day 8 stub: a CPU program polls STATUS, exchanges two
 bytes through TXRX against the testbench slave, and the D-cache
 counters prove every poll bypassed the cache. Phase 5 is now complete
-with no stub left — UART and SPI both live in MEM.
+with no stub left — UART and SPI both live in MEM. Day 12 builds a
+32-bit timer as a standalone module (COUNT/CTRL/COMPARE/STATUS,
+one-shot and auto-reload compare match, maskable irq flag) and
+reserves 0x60000000 for wiring it into MEM next, the same
+standalone-then-wire order as the UART and SPI.
 
 ## What is in this repo
 
-- `rtl/` — Verilog sources. `spi_master.v` is the Day 10 work (SPI
+- `rtl/` — Verilog sources. `timer.v` is the Day 12 work (32-bit
+  timer, COUNT 0x00 / CTRL 0x04 / COMPARE 0x08 / STATUS 0x0C,
+  standalone; 0x60000000 reserved for MEM wiring next);
+  `spi_master.v` is the Day 10 work (SPI
   master, mode 0, TXRX 0x00 / STATUS 0x04), wired into MEM at
   0x50000000 on Day 11 with the pins leaving the SoC as `spi_sclk` /
   `spi_mosi` / `spi_miso` / `spi_cs_n` / `spi_busy`;
@@ -86,7 +94,14 @@ with no stub left — UART and SPI both live in MEM.
   forwarded to the very next instruction, and the measured MEM
   occupancy of 16 cycles. There is no differential check for this
   program — the single-cycle CPU has no accelerator.
-  `tb/spi_master_tb.v` tests the SPI master on its own against a
+  `tb/timer_tb.v` tests the timer on its own: one-shot match timing
+  measured in cycles (COMPARE = 10 fires 11 edges after the enable
+  write — 10 increments plus the match cycle), COUNT held at COMPARE
+  with enable self-cleared, write-1-to-clear STATUS, irq masking
+  with the match still latched, auto-reload COUNT sequence 0..4 at
+  COMPARE = 4 sampled by back-to-back reads, COMPARE = 0 free-run
+  with no match, exact COUNT write while enabled, 32-bit wraparound,
+  unmapped offsets, and reset mid-run. `tb/spi_master_tb.v` tests the SPI master on its own against a
   behavioural mode-0 slave that changes miso on falling sclk and
   captures mosi on rising sclk: full-duplex exchanges (0xA5/0x3C,
   0x00/0xFF, 0xFF/0x00), exactly 8 rising edges with cs_n low
@@ -178,6 +193,11 @@ vvp sim/spi_master_tb.vvp
 iverilog -o sim/spi_cpu_tb.vvp rtl/*.v tb/spi_cpu_tb.v
 vvp sim/spi_cpu_tb.vvp
 
+# Timer only (standalone: one-shot measured timing, auto-reload
+# sequence, irq masking, write-1-to-clear, wraparound, reset mid-run)
+iverilog -o sim/timer_tb.vvp rtl/timer.v tb/timer_tb.v
+vvp sim/timer_tb.vvp
+
 # End-to-end demo (pipelined CPU: stage A/B, mmat, print C in decimal
 # over the UART; testbench recomputes C and the expected byte stream
 # itself and compares all 57 bytes off the wire)
@@ -199,7 +219,8 @@ with its loop's second pass at 8/8 hits), and both end in
 `UART CPU TEST SUMMARY: 13/13 passed` and
 `DEMO E2E TEST SUMMARY: 68/68 passed` and
 `SPI MASTER TEST SUMMARY: 32/32 passed` and
-`SPI CPU TEST SUMMARY: 21/21 passed`, all ending in
+`SPI CPU TEST SUMMARY: 21/21 passed` and
+`TIMER TEST SUMMARY: 33/33 passed`, all ending in
 `ALL TESTS PASSED`. The demo's 57 bytes on the wire are
 
 ```
