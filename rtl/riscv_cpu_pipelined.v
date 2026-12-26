@@ -36,7 +36,11 @@
 //         bit 0 before each SW) and 0x50000000 was reserved for SPI.
 //         Day 11 wires the Day 10 SPI master (mode 0, TXRX/STATUS,
 //         driver polls STATUS bit 0 before each SW) into that window
-//         in place of the stub. Every peripheral window bypasses
+//         in place of the stub. Day 13 wires the Day 12 timer
+//         (COUNT/CTRL/COMPARE/STATUS at 0x60000000, driver polls
+//         STATUS bit 0 for the compare match; the maskable irq pin
+//         leaves the SoC, ready for an interrupt controller).
+//         Every peripheral window bypasses
 //         the D-cache and data_mem for the same staleness reason
 //         as the accelerator: STATUS must never be cached.
 //   WB  : write-back mux (ALU result / loaded data / PC+4 / immediate),
@@ -83,7 +87,8 @@ module riscv_cpu_pipelined #(
     output wire        spi_mosi,      // SPI master out, MSB first
     input  wire        spi_miso,      // SPI master in, sampled on rising sclk
     output wire        spi_cs_n,      // SPI chip select, active low
-    output wire        spi_busy       // 1 while a transfer is running
+    output wire        spi_busy,      // 1 while a transfer is running
+    output wire        timer_irq      // timer match & irq_enable (Day 13)
 );
 
     // ---- program counter ---------------------------------------------------
@@ -451,7 +456,8 @@ module riscv_cpu_pipelined #(
     // (read_word) is the refill source — its extended read_data cannot
     // give the whole word back, so that port is left unconnected here.
     //
-    // Peripheral windows (Day 6 accelerator, Day 8 UART, Day 11 SPI):
+    // Peripheral windows (Day 6 accelerator, Day 8 UART, Day 11 SPI,
+    // Day 13 timer):
     // one decode on addr[31:28] selects the device, and every window
     // bypasses data_mem and the D-cache. The D-cache must never see
     // these addresses -- a cached C row or UART STATUS would go
@@ -460,10 +466,12 @@ module riscv_cpu_pipelined #(
     //   4'h8  matmul accelerator  0x80000000
     //   4'h4  UART transmitter    0x40000000
     //   4'h5  SPI master          0x50000000 (Day 11, was the Day 8 stub)
+    //   4'h6  timer               0x60000000 (Day 13)
     wire        is_accel = (mem_alu_result[31:28] == 4'h8);
     wire        is_uart  = (mem_alu_result[31:28] == 4'h4);
     wire        is_spi   = (mem_alu_result[31:28] == 4'h5);
-    wire        is_periph = is_accel || is_uart || is_spi;
+    wire        is_timer = (mem_alu_result[31:28] == 4'h6);
+    wire        is_periph = is_accel || is_uart || is_spi || is_timer;
     wire [31:0] dmem_raw_word;
     data_mem u_dmem (
         .clk(clk),
@@ -577,12 +585,33 @@ module riscv_cpu_pipelined #(
         .busy(spi_busy)
     );
 
+    // ---- timer (MEM stage, Day 13) ---------------------------------------
+    // The Day 12 standalone timer, wired exactly like the UART/SPI:
+    // the driver writes COMPARE/COUNT/CTRL with SW and polls STATUS
+    // bit 0 (match) with LW, clearing it write-1-to-clear. No
+    // pipeline stall -- the timer counts in the background while the
+    // CPU runs, which is the point of it. The maskable irq pin
+    // leaves the SoC as timer_irq; with no interrupt controller yet
+    // it is observed, not taken.
+    wire [31:0] timer_read_data;
+    timer u_timer (
+        .clk(clk),
+        .rst(rst),
+        .addr(mem_alu_result),
+        .write_data(mem_write_data),
+        .mem_write(mem_mem_write && is_timer),
+        .mem_read(mem_mem_read && is_timer),
+        .read_data(timer_read_data),
+        .irq(timer_irq)
+    );
+
     // Loads from a peripheral window read that device, not the
     // D-cache. Stores never read, so the mux only matters for loads;
     // mmat never reads.
     wire [31:0] dmem_read_data = is_accel ? accel_read_data :
                                  is_uart  ? uart_read_data :
                                  is_spi   ? spi_read_data :
+                                 is_timer ? timer_read_data :
                                             dcache_read_data;
 
     always @(posedge clk) begin

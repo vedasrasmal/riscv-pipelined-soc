@@ -2,20 +2,20 @@
 // timer.v — 32-bit timer / cycle counter with compare match
 // RV32I pipelined SoC (Vedas Rasmal, GHRCEM Pune)
 //
-// Day 12 builds the timer as a standalone module, exactly as Day 7
+// Day 12 built the timer as a standalone module, exactly as Day 7
 // proved the UART transmitter and Day 10 the SPI master before each
-// was wired into MEM. Wiring is the next step: base 0x60000000 (the
+// was wired into MEM. Day 13 wires it in: base 0x60000000 (the
 // next free addr[31:28] nibble after accelerator 0x8, UART 0x4 and
 // SPI 0x5), gated by an is_timer decode in riscv_cpu_pipelined.v,
-// with the irq pin leaving the SoC. There is no interrupt controller
-// yet, so v1 drivers poll STATUS; irq is provided (and maskable) so
+// with the irq pin leaving the SoC as timer_irq. There is no
+// interrupt controller yet, so v1 drivers poll STATUS; irq is provided (and maskable) so
 // the pin is ready when one arrives. Same bus style as uart_tx.v /
 // spi_master.v so that wiring is a copy of the Day 8/11 pattern: clk,
 // synchronous active-high rst, 32-bit addr (only addr[7:0] decoded),
 // 32-bit write_data, mem_write, mem_read, 32-bit read_data, plus irq.
 //
-// Register map — offsets inside the timer window (base 0x60000000
-// reserved for the wiring step; only addr[7:0] decoded here):
+// Register map — offsets inside the timer window (base 0x60000000;
+// only addr[7:0] decoded here):
 //   0x00  COUNT   — read the running count; write sets the count.
 //   0x04  CTRL    — bit 0 enable, bit 1 auto_reload, bit 2 irq_enable.
 //                   Readback returns the three bits. In one-shot mode
