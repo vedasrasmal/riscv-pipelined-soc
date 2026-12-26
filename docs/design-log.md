@@ -3,6 +3,36 @@
 Every non-obvious choice in this build, with its reasoning, so a reader
 sees thinking, not copying. Newest entries first.
 
+## Day 13 — timer wired into MEM (26 Dec 2026)
+
+- **The Day 12 timer now sits in MEM at 0x60000000**, gated by a new
+  `is_timer` decode (addr[31:28] = 4'h6) folded into the existing
+  `is_periph` signal, exactly the Day 8/11 pattern: COUNT/CTRL/
+  COMPARE/STATUS bypass the D-cache and data_mem, because a cached
+  STATUS would go stale and the poll loop would never see the match
+  latch. No pipeline stall — the timer counts in the background
+  while the CPU runs, which is the point of it; the driver polls.
+- **The irq pin leaves the SoC as `timer_irq`, observed not taken.**
+  There is still no interrupt controller, so nothing in the CPU
+  reacts to it yet. Exporting it now means the pin, the mask bit and
+  the latched match are all proven end to end before a controller
+  exists to consume them; older testbenches are untouched because
+  the new port is simply left unconnected there (named ports).
+- **Verification: 14/14 on the new testbench** (`tb/timer_cpu_tb.v`,
+  program `tb/prog_timer.asm`, reached end in a measured 61 cycles):
+  STATUS/COUNT before, COMPARE readback, one-shot match by polling,
+  COUNT held at COMPARE = 10, enable self-cleared with irq_enable
+  kept (CTRL = 4), write-1-to-clear, unmapped offset read/write
+  ignored, plain RAM load, `timer_irq` asserted on the match and low
+  after the clear, and D-cache counters 1 hit / 1 miss (the RAM load
+  only) proving every timer poll bypassed the cache. All older
+  suites still pass: pipeline regs 23/23, I-cache 139/139, D-cache
+  201/201, matmul standalone 245/245, full CPU 1232/1232, mmat CPU
+  17/17, UART TX standalone 69/69, UART CPU 13/13, SPI standalone
+  32/32, SPI CPU 21/21, timer standalone 33/33, demo 68/68. Next
+  candidates: an interrupt controller to take `timer_irq`, or a
+  GPIO window at the next free nibble.
+
 ## Day 12 — 32-bit timer standalone (25 Dec 2026)
 
 - **A timer is the next peripheral, in the same order UART and SPI
