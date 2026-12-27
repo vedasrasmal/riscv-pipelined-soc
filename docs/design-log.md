@@ -3,6 +3,54 @@
 Every non-obvious choice in this build, with its reasoning, so a reader
 sees thinking, not copying. Newest entries first.
 
+## Day 14 — 32-bit GPIO standalone (27 Dec 2026)
+
+- **GPIO is the next peripheral, in the same order UART, SPI and
+  the timer were built.** Day 14 proves `rtl/gpio.v` standalone and
+  reserves 0x70000000 (the next free addr[31:28] nibble after
+  accelerator 0x8, UART 0x4, SPI 0x5, timer 0x6) for the wiring
+  step, which is next: an `is_gpio` decode in MEM and the pins
+  leaving the SoC. The CPU and every older testbench are untouched,
+  so this is one tested part. Until now the SoC could talk serial
+  and time things but could not simply drive or read a pin — the
+  LED/button/relay case every other peripheral assumes.
+- **Atomic SET/CLEAR/TOGGLE, not just DATA_OUT.** DATA_OUT 0x00 /
+  DATA_IN 0x04 / DIR 0x08 is the minimum GPIO; SET 0x0C, CLEAR
+  0x10 and TOGGLE 0x14 (write 1s to act on those bits, 0s leave
+  them alone, read as 0) let one pin change in a single store
+  instead of load-modify-store — three instructions and a window
+  where another writer's pin change would be overwritten by the
+  stale value. That window matters once an interrupt controller
+  takes `timer_irq`, so the registers arrive before it does.
+- **The latch and the pins are different things, on purpose.**
+  `gpio_out` is the latch masked by DIR and `gpio_oe` is DIR, so
+  an input pin shows 0 on `gpio_out`, never a stale latch bit, and
+  no internal tristate is used. A value can be staged in DATA_OUT
+  while pins are inputs and revealed by one DIR write; switching
+  back to input hides the bit but keeps the latch. DATA_IN reads
+  every pin including outputs, so it shows what is on the pins,
+  not what was intended.
+- **Inputs are synchronised, latency measured.** `gpio_in` passes
+  through two flops before DATA_IN reads it, so a pin change
+  reaches DATA_IN exactly 2 clock edges later — measured in the
+  testbench, including that it is not 1. Two flops is the standard
+  minimum against metastability; it delays, it does not debounce.
+  No pin-change interrupt in v1: drivers poll DATA_IN, the same
+  poll-first order as the timer's STATUS.
+- **Verification: 34/34 on the new testbench** (`tb/gpio_tb.v`):
+  reset state, staged latch masked while DIR=0, DIR revealing
+  exactly the output bits, SET/CLEAR/TOGGLE touching only bits
+  written as 1 (writing 0 changes nothing, all three read as 0),
+  input/output switching keeping the latch, synchroniser latency
+  measured at 2 cycles, DATA_IN reading output pins and ignoring
+  writes, full-width alternating patterns, unmapped offsets,
+  `mem_read` gating, reset mid-run and working again. All older
+  suites still pass: pipeline regs 23/23, I-cache 139/139, D-cache
+  201/201, matmul standalone 245/245, full CPU 1232/1232, mmat CPU
+  17/17, UART TX standalone 69/69, UART CPU 13/13, SPI standalone
+  32/32, SPI CPU 21/21, timer standalone 33/33, timer CPU 14/14,
+  demo 68/68. Next: wire the GPIO into MEM at 0x70000000.
+
 ## Day 13 — timer wired into MEM (26 Dec 2026)
 
 - **The Day 12 timer now sits in MEM at 0x60000000**, gated by a new

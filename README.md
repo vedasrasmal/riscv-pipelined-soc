@@ -1,7 +1,7 @@
 # RV32I Pipelined SoC
 
 A 5-stage pipelined RV32I system-on-chip in Verilog, with direct-mapped
-caches, a memory-mapped 4x4 matrix-multiply accelerator, and UART/SPI/timer
+caches, a memory-mapped 4x4 matrix-multiply accelerator, and UART/SPI/timer/GPIO
 peripherals — built up from a verified single-cycle CPU.
 
 ## Status
@@ -24,6 +24,7 @@ the pipeline is built from.
 | SPI master (mode 0, MSB first, 8-bit) | Done — standalone 32/32, wired into MEM at 0x50000000 on Day 11, CPU test 21/21, 80 cycles/byte measured, see below |
 | End-to-end demo (stage A/B, `mmat`, print C in decimal over UART) | Done — 68/68 checks pass, 57 bytes verified on the wire, see below |
 | 32-bit timer (count/compare, one-shot + auto-reload, maskable irq) | Done — standalone 33/33, COMPARE=10 fires in a measured 11 cycles, wired into MEM at 0x60000000 on Day 13, CPU test 14/14, see below |
+| 32-bit GPIO (direction, atomic set/clear/toggle, synchronised inputs) | Done — standalone 34/34 on Day 14, input latency measured at 2 cycles, wiring into MEM at 0x70000000 is next, see below |
 
 Phase 3 (caches) is done — I-cache (Day 3) and D-cache (Day 4). Phase 4
 (accelerator) is done — the accelerator module (Day 5) and the custom
@@ -44,11 +45,18 @@ one-shot and auto-reload compare match, maskable irq flag), the same
 standalone-then-wire order as the UART and SPI, and Day 13 wires it
 into MEM at 0x60000000: a CPU program runs a one-shot compare match
 by polling STATUS, the maskable `timer_irq` pin leaves the SoC, and
-the D-cache counters prove every poll bypassed the cache.
+the D-cache counters prove every poll bypassed the cache. Day 14
+builds a 32-bit GPIO as a standalone module (DATA_OUT/DATA_IN/DIR
+plus atomic SET/CLEAR/TOGGLE, two-flop input synchroniser), the
+same standalone-then-wire order; wiring it into MEM at 0x70000000
+is next.
 
 ## What is in this repo
 
-- `rtl/` — Verilog sources. `timer.v` is the Day 12 work (32-bit
+- `rtl/` — Verilog sources. `gpio.v` is the Day 14 work (32-bit
+  GPIO, DATA_OUT 0x00 / DATA_IN 0x04 / DIR 0x08 / SET 0x0C /
+  CLEAR 0x10 / TOGGLE 0x14, standalone — MEM wiring at 0x70000000
+  is next); `timer.v` is the Day 12 work (32-bit
   timer, COUNT 0x00 / CTRL 0x04 / COMPARE 0x08 / STATUS 0x0C),
   wired into MEM at 0x60000000 on Day 13 with the irq pin leaving
   the SoC as `timer_irq`;
@@ -112,7 +120,13 @@ the D-cache counters prove every poll bypassed the cache.
   the match write-1-to-clear, and the testbench checks the
   `timer_irq` pin rose on the match and fell after the clear, plus
   D-cache counters (1 hit / 1 miss — the one plain RAM load) proving
-  every poll bypassed the cache. `tb/spi_master_tb.v` tests the SPI master on its own against a
+  every poll bypassed the cache. `tb/gpio_tb.v` tests the GPIO on
+  its own: staging DATA_OUT while pins are inputs (latch kept,
+  `gpio_out` masked to 0), DIR revealing exactly the output bits,
+  atomic SET/CLEAR/TOGGLE touching only the bits written as 1,
+  switching back to input hiding but keeping the latch, the input
+  synchroniser latency measured at exactly 2 cycles, DATA_IN
+  reading output pins too, unmapped offsets, and reset mid-run. `tb/spi_master_tb.v` tests the SPI master on its own against a
   behavioural mode-0 slave that changes miso on falling sclk and
   captures mosi on rising sclk: full-duplex exchanges (0xA5/0x3C,
   0x00/0xFF, 0xFF/0x00), exactly 8 rising edges with cs_n low
@@ -214,6 +228,11 @@ vvp sim/timer_tb.vvp
 iverilog -o sim/timer_cpu_tb.vvp rtl/*.v tb/timer_cpu_tb.v
 vvp sim/timer_cpu_tb.vvp
 
+# GPIO only (standalone: staged latch masked by DIR, atomic
+# set/clear/toggle, 2-cycle input synchroniser, reset mid-run)
+iverilog -o sim/gpio_tb.vvp rtl/gpio.v tb/gpio_tb.v
+vvp sim/gpio_tb.vvp
+
 # End-to-end demo (pipelined CPU: stage A/B, mmat, print C in decimal
 # over the UART; testbench recomputes C and the expected byte stream
 # itself and compares all 57 bytes off the wire)
@@ -237,7 +256,8 @@ with its loop's second pass at 8/8 hits), and both end in
 `SPI MASTER TEST SUMMARY: 32/32 passed` and
 `SPI CPU TEST SUMMARY: 21/21 passed` and
 `TIMER TEST SUMMARY: 33/33 passed` and
-`TIMER CPU TEST SUMMARY: 14/14 passed`, all ending in
+`TIMER CPU TEST SUMMARY: 14/14 passed` and
+`GPIO TEST SUMMARY: 34/34 passed`, all ending in
 `ALL TESTS PASSED`. The demo's 57 bytes on the wire are
 
 ```
