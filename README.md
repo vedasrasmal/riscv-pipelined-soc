@@ -24,7 +24,7 @@ the pipeline is built from.
 | SPI master (mode 0, MSB first, 8-bit) | Done — standalone 32/32, wired into MEM at 0x50000000 on Day 11, CPU test 21/21, 80 cycles/byte measured, see below |
 | End-to-end demo (stage A/B, `mmat`, print C in decimal over UART) | Done — 68/68 checks pass, 57 bytes verified on the wire, see below |
 | 32-bit timer (count/compare, one-shot + auto-reload, maskable irq) | Done — standalone 33/33, COMPARE=10 fires in a measured 11 cycles, wired into MEM at 0x60000000 on Day 13, CPU test 14/14, see below |
-| 32-bit GPIO (direction, atomic set/clear/toggle, synchronised inputs) | Done — standalone 34/34 on Day 14, input latency measured at 2 cycles, wiring into MEM at 0x70000000 is next, see below |
+| 32-bit GPIO (direction, atomic set/clear/toggle, synchronised inputs) | Done — standalone 34/34, input latency measured at 2 cycles, wired into MEM at 0x70000000 on Day 15, CPU test 16/16, see below |
 
 Phase 3 (caches) is done — I-cache (Day 3) and D-cache (Day 4). Phase 4
 (accelerator) is done — the accelerator module (Day 5) and the custom
@@ -48,15 +48,19 @@ by polling STATUS, the maskable `timer_irq` pin leaves the SoC, and
 the D-cache counters prove every poll bypassed the cache. Day 14
 builds a 32-bit GPIO as a standalone module (DATA_OUT/DATA_IN/DIR
 plus atomic SET/CLEAR/TOGGLE, two-flop input synchroniser), the
-same standalone-then-wire order; wiring it into MEM at 0x70000000
-is next.
+same standalone-then-wire order, and Day 15 wires it into MEM at
+0x70000000: a CPU program stages DATA_OUT while the pins are
+inputs, reveals the output nibble with DIR, changes single pins
+with SET/CLEAR/TOGGLE, and the D-cache counters prove every GPIO
+load bypassed the cache.
 
 ## What is in this repo
 
 - `rtl/` — Verilog sources. `gpio.v` is the Day 14 work (32-bit
   GPIO, DATA_OUT 0x00 / DATA_IN 0x04 / DIR 0x08 / SET 0x0C /
-  CLEAR 0x10 / TOGGLE 0x14, standalone — MEM wiring at 0x70000000
-  is next); `timer.v` is the Day 12 work (32-bit
+  CLEAR 0x10 / TOGGLE 0x14), wired into MEM at 0x70000000 on
+  Day 15 with the pins leaving the SoC as `gpio_in` / `gpio_out` /
+  `gpio_oe`; `timer.v` is the Day 12 work (32-bit
   timer, COUNT 0x00 / CTRL 0x04 / COMPARE 0x08 / STATUS 0x0C),
   wired into MEM at 0x60000000 on Day 13 with the irq pin leaving
   the SoC as `timer_irq`;
@@ -82,7 +86,8 @@ is next.
   the test programs (`.asm` + `.hex`; four differential programs plus
   `prog_matmul` for the custom instruction, `prog_uart` for the UART
   in MEM, `prog_spi` for the SPI master in MEM, `prog_timer` for the
-  timer in MEM, and `prog_demo` for the end-to-end demo). Every check prints PASS
+  timer in MEM, `prog_gpio` for the GPIO in MEM, and `prog_demo`
+  for the end-to-end demo). Every check prints PASS
   or FAIL, and the run ends non-zero (`$fatal`) if anything fails.
   `tb/demo_e2e_tb.v` runs the Day 9 demo (`tb/prog_demo.asm`): the
   program stages A/B, launches `mmat`, reads C back, and prints it in
@@ -126,7 +131,16 @@ is next.
   atomic SET/CLEAR/TOGGLE touching only the bits written as 1,
   switching back to input hiding but keeping the latch, the input
   synchroniser latency measured at exactly 2 cycles, DATA_IN
-  reading output pins too, unmapped offsets, and reset mid-run. `tb/spi_master_tb.v` tests the SPI master on its own against a
+  reading output pins too, unmapped offsets, and reset mid-run.
+  `tb/gpio_cpu_tb.v` tests the GPIO wired into the CPU
+  (`tb/prog_gpio.asm`): the driver stages DATA_OUT = 0x3C while
+  every pin is an input (the testbench checks `gpio_out` stayed
+  masked to 0), reveals the low nibble with DIR = 0x0F, walks the
+  latch 0x3C -> 0xBC -> 0xB8 -> 0x99 with SET/CLEAR/TOGGLE, reads
+  DATA_IN = 0xA5 from the pins the testbench drives, and the
+  testbench checks the final pins (`gpio_oe` = 0x0F, `gpio_out` =
+  0x09) plus D-cache counters (1 hit / 1 miss — the one plain RAM
+  load) proving every GPIO load bypassed the cache. `tb/spi_master_tb.v` tests the SPI master on its own against a
   behavioural mode-0 slave that changes miso on falling sclk and
   captures mosi on rising sclk: full-duplex exchanges (0xA5/0x3C,
   0x00/0xFF, 0xFF/0x00), exactly 8 rising edges with cs_n low
@@ -233,6 +247,11 @@ vvp sim/timer_cpu_tb.vvp
 iverilog -o sim/gpio_tb.vvp rtl/gpio.v tb/gpio_tb.v
 vvp sim/gpio_tb.vvp
 
+# GPIO wired into MEM (pipelined CPU: stage DATA_OUT, DIR reveal,
+# atomic SET/CLEAR/TOGGLE, DATA_IN from the pads, D-cache bypass)
+iverilog -o sim/gpio_cpu_tb.vvp rtl/*.v tb/gpio_cpu_tb.v
+vvp sim/gpio_cpu_tb.vvp
+
 # End-to-end demo (pipelined CPU: stage A/B, mmat, print C in decimal
 # over the UART; testbench recomputes C and the expected byte stream
 # itself and compares all 57 bytes off the wire)
@@ -257,7 +276,8 @@ with its loop's second pass at 8/8 hits), and both end in
 `SPI CPU TEST SUMMARY: 21/21 passed` and
 `TIMER TEST SUMMARY: 33/33 passed` and
 `TIMER CPU TEST SUMMARY: 14/14 passed` and
-`GPIO TEST SUMMARY: 34/34 passed`, all ending in
+`GPIO TEST SUMMARY: 34/34 passed` and
+`GPIO CPU TEST SUMMARY: 16/16 passed`, all ending in
 `ALL TESTS PASSED`. The demo's 57 bytes on the wire are
 
 ```

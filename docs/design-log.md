@@ -3,6 +3,39 @@
 Every non-obvious choice in this build, with its reasoning, so a reader
 sees thinking, not copying. Newest entries first.
 
+## Day 15 — GPIO wired into MEM (28 Dec 2026)
+
+- **The Day 14 GPIO now sits in MEM at 0x70000000**, gated by a new
+  `is_gpio` decode (addr[31:28] = 4'h7) folded into the existing
+  `is_periph` signal, exactly the Day 8/11/13 pattern:
+  DATA_OUT/DATA_IN/DIR/SET/CLEAR/TOGGLE bypass the D-cache and
+  data_mem, because a cached DATA_IN would never see a pin change.
+  No pipeline stall — a pin write lands in one MEM cycle like every
+  other peripheral store, and the atomic registers keep their
+  one-store promise from the CPU side too.
+- **The pins leave the SoC as `gpio_in` / `gpio_out` / `gpio_oe`.**
+  `gpio_in` is the first wide input port on the top level, so every
+  older testbench now ties it to 0 explicitly instead of leaving a
+  floating input feeding the synchroniser — the one place the
+  named-port "leave it unconnected" trick from `timer_irq` does not
+  carry over, because that was an output.
+- **Verification: 16/16 on the new testbench** (`tb/gpio_cpu_tb.v`,
+  program `tb/prog_gpio.asm`, reached end in a measured 54 cycles):
+  DATA_OUT/DIR after reset, DATA_IN = 0xA5 from the pads, staged
+  latch 0x3C with `gpio_out` checked masked to 0 while DIR = 0,
+  DIR = 0x0F reveal, latch walked 0x3C -> 0xBC -> 0xB8 -> 0x99 by
+  SET/CLEAR/TOGGLE, SET write-only, unmapped offset read/write
+  ignored, DATA_IN write ignored, plain RAM load, final pins
+  `gpio_oe` = 0x0F / `gpio_out` = 0x09, and D-cache counters
+  1 hit / 1 miss (the RAM load only) proving every GPIO load
+  bypassed the cache. All older suites still pass: pipeline regs
+  23/23, I-cache 139/139, D-cache 201/201, matmul standalone
+  245/245, full CPU 1232/1232, mmat CPU 17/17, UART TX standalone
+  69/69, UART CPU 13/13, SPI standalone 32/32, SPI CPU 21/21, timer
+  standalone 33/33, timer CPU 14/14, GPIO standalone 34/34, demo
+  68/68. Next candidate: an interrupt controller to take
+  `timer_irq`.
+
 ## Day 14 — 32-bit GPIO standalone (27 Dec 2026)
 
 - **GPIO is the next peripheral, in the same order UART, SPI and
