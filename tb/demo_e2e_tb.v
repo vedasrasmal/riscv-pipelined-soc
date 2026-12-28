@@ -54,7 +54,8 @@ module demo_e2e_tb;
         .clk(clk), .rst(rst),
         .icache_hits(), .icache_misses(),
         .dcache_hits(dcache_hits), .dcache_misses(dcache_misses),
-        .uart_tx_line(tx_line), .uart_busy(tx_busy)
+        .uart_tx_line(tx_line), .uart_busy(tx_busy),
+        .gpio_in(32'd0)
     );
 
     always #5 clk = ~clk;

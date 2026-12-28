@@ -57,7 +57,8 @@ module timer_cpu_tb;
         .uart_tx_line(), .uart_busy(),
         .spi_sclk(), .spi_mosi(), .spi_miso(1'b0),
         .spi_cs_n(), .spi_busy(),
-        .timer_irq(timer_irq)
+        .timer_irq(timer_irq),
+        .gpio_in(32'd0)
     );
 
     always #5 clk = ~clk;

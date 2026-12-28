@@ -59,7 +59,8 @@ module spi_cpu_tb;
         .dcache_hits(dcache_hits), .dcache_misses(dcache_misses),
         .uart_tx_line(), .uart_busy(),
         .spi_sclk(sclk), .spi_mosi(mosi), .spi_miso(miso),
-        .spi_cs_n(cs_n), .spi_busy(spi_busy)
+        .spi_cs_n(cs_n), .spi_busy(spi_busy),
+        .gpio_in(32'd0)
     );
 
     always #5 clk = ~clk;

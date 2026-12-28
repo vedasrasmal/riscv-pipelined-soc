@@ -56,7 +56,8 @@ module matmul_cpu_tb;
     riscv_cpu_pipelined #(.HEX_FILE("tb/prog_matmul.hex")) pipe (
         .clk(clk), .rst(rst),
         .icache_hits(), .icache_misses(),
-        .dcache_hits(), .dcache_misses()
+        .dcache_hits(), .dcache_misses(),
+        .gpio_in(32'd0)
     );
 
     always #5 clk = ~clk;

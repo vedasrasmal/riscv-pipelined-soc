@@ -39,7 +39,10 @@
 //         in place of the stub. Day 13 wires the Day 12 timer
 //         (COUNT/CTRL/COMPARE/STATUS at 0x60000000, driver polls
 //         STATUS bit 0 for the compare match; the maskable irq pin
-//         leaves the SoC, ready for an interrupt controller).
+//         leaves the SoC, ready for an interrupt controller). Day 15
+//         wires the Day 14 GPIO (DATA_OUT/DATA_IN/DIR plus atomic
+//         SET/CLEAR/TOGGLE at 0x70000000) the same way, with the
+//         pins leaving the SoC as gpio_in/gpio_out/gpio_oe.
 //         Every peripheral window bypasses
 //         the D-cache and data_mem for the same staleness reason
 //         as the accelerator: STATUS must never be cached.
@@ -88,7 +91,10 @@ module riscv_cpu_pipelined #(
     input  wire        spi_miso,      // SPI master in, sampled on rising sclk
     output wire        spi_cs_n,      // SPI chip select, active low
     output wire        spi_busy,      // 1 while a transfer is running
-    output wire        timer_irq      // timer match & irq_enable (Day 13)
+    output wire        timer_irq,     // timer match & irq_enable (Day 13)
+    input  wire [31:0] gpio_in,       // GPIO pin levels from the pads (Day 15)
+    output wire [31:0] gpio_out,      // GPIO latch masked by DIR, to the pads
+    output wire [31:0] gpio_oe        // 1 = pad drives gpio_out
 );
 
     // ---- program counter ---------------------------------------------------
@@ -457,7 +463,7 @@ module riscv_cpu_pipelined #(
     // give the whole word back, so that port is left unconnected here.
     //
     // Peripheral windows (Day 6 accelerator, Day 8 UART, Day 11 SPI,
-    // Day 13 timer):
+    // Day 13 timer, Day 15 GPIO):
     // one decode on addr[31:28] selects the device, and every window
     // bypasses data_mem and the D-cache. The D-cache must never see
     // these addresses -- a cached C row or UART STATUS would go
@@ -467,11 +473,14 @@ module riscv_cpu_pipelined #(
     //   4'h4  UART transmitter    0x40000000
     //   4'h5  SPI master          0x50000000 (Day 11, was the Day 8 stub)
     //   4'h6  timer               0x60000000 (Day 13)
+    //   4'h7  GPIO                0x70000000 (Day 15)
     wire        is_accel = (mem_alu_result[31:28] == 4'h8);
     wire        is_uart  = (mem_alu_result[31:28] == 4'h4);
     wire        is_spi   = (mem_alu_result[31:28] == 4'h5);
     wire        is_timer = (mem_alu_result[31:28] == 4'h6);
-    wire        is_periph = is_accel || is_uart || is_spi || is_timer;
+    wire        is_gpio  = (mem_alu_result[31:28] == 4'h7);
+    wire        is_periph = is_accel || is_uart || is_spi || is_timer ||
+                            is_gpio;
     wire [31:0] dmem_raw_word;
     data_mem u_dmem (
         .clk(clk),
@@ -605,6 +614,28 @@ module riscv_cpu_pipelined #(
         .irq(timer_irq)
     );
 
+    // ---- GPIO (MEM stage, Day 15) ----------------------------------------
+    // The Day 14 standalone GPIO, wired exactly like the UART/SPI/
+    // timer: the driver stages DATA_OUT, sets DIR, then changes single
+    // pins with the atomic SET/CLEAR/TOGGLE registers and reads the
+    // synchronised pins back from DATA_IN, all with SW/LW. No
+    // pipeline stall -- a pin write lands in one MEM cycle like every
+    // other peripheral store. The pins leave the SoC as gpio_in /
+    // gpio_out / gpio_oe for the pad ring to tristate input pins.
+    wire [31:0] gpio_read_data;
+    gpio u_gpio (
+        .clk(clk),
+        .rst(rst),
+        .addr(mem_alu_result),
+        .write_data(mem_write_data),
+        .mem_write(mem_mem_write && is_gpio),
+        .mem_read(mem_mem_read && is_gpio),
+        .read_data(gpio_read_data),
+        .gpio_in(gpio_in),
+        .gpio_out(gpio_out),
+        .gpio_oe(gpio_oe)
+    );
+
     // Loads from a peripheral window read that device, not the
     // D-cache. Stores never read, so the mux only matters for loads;
     // mmat never reads.
@@ -612,6 +643,7 @@ module riscv_cpu_pipelined #(
                                  is_uart  ? uart_read_data :
                                  is_spi   ? spi_read_data :
                                  is_timer ? timer_read_data :
+                                 is_gpio  ? gpio_read_data :
                                             dcache_read_data;
 
     always @(posedge clk) begin

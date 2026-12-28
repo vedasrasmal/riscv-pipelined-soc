@@ -53,7 +53,8 @@ module uart_cpu_tb;
         .dcache_hits(dcache_hits), .dcache_misses(dcache_misses),
         .uart_tx_line(tx_line), .uart_busy(tx_busy),
         .spi_sclk(), .spi_mosi(), .spi_miso(1'b0),
-        .spi_cs_n(), .spi_busy()
+        .spi_cs_n(), .spi_busy(),
+        .gpio_in(32'd0)
     );
 
     always #5 clk = ~clk;

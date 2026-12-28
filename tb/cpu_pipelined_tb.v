@@ -63,22 +63,26 @@ module cpu_pipelined_tb;
     riscv_cpu_pipelined #(.HEX_FILE("tb/prog_arith.hex")) pipe_arith (
         .clk(clk), .rst(rst),
         .icache_hits(arith_hits), .icache_misses(arith_misses),
-        .dcache_hits(arith_dhits), .dcache_misses(arith_dmisses)
+        .dcache_hits(arith_dhits), .dcache_misses(arith_dmisses),
+        .gpio_in(32'd0)
     );
     riscv_cpu_pipelined #(.HEX_FILE("tb/prog_branch.hex")) pipe_branch (
         .clk(clk), .rst(rst),
         .icache_hits(branch_hits), .icache_misses(branch_misses),
-        .dcache_hits(branch_dhits), .dcache_misses(branch_dmisses)
+        .dcache_hits(branch_dhits), .dcache_misses(branch_dmisses),
+        .gpio_in(32'd0)
     );
     riscv_cpu_pipelined #(.HEX_FILE("tb/prog_lui.hex")) pipe_lui (
         .clk(clk), .rst(rst),
         .icache_hits(lui_hits), .icache_misses(lui_misses),
-        .dcache_hits(lui_dhits), .dcache_misses(lui_dmisses)
+        .dcache_hits(lui_dhits), .dcache_misses(lui_dmisses),
+        .gpio_in(32'd0)
     );
     riscv_cpu_pipelined #(.HEX_FILE("tb/prog_hazard.hex")) pipe_hazard (
         .clk(clk), .rst(rst),
         .icache_hits(hazard_hits), .icache_misses(hazard_misses),
-        .dcache_hits(hazard_dhits), .dcache_misses(hazard_dmisses)
+        .dcache_hits(hazard_dhits), .dcache_misses(hazard_dmisses),
+        .gpio_in(32'd0)
     );
 
     // ---- single-cycle golden models (same programs) -------------------------
