@@ -3,6 +3,68 @@
 Every non-obvious choice in this build, with its reasoning, so a reader
 sees thinking, not copying. Newest entries first.
 
+## Day 16 — interrupt controller standalone (29 Dec 2026)
+
+- **The interrupt controller is the next part, in the same order
+  every peripheral before it was built.** Day 16 proves
+  `rtl/irq_ctrl.v` standalone and reserves 0x90000000 (the next
+  free addr[31:28] nibble after accelerator 0x8, UART 0x4, SPI
+  0x5, timer 0x6, GPIO 0x7) for the wiring step, which is next:
+  an `is_irq` decode in MEM, `timer_irq` on source 0, and the
+  single `irq` pin leaving the SoC. The CPU and every older
+  testbench are untouched, so this is one tested part. Until now
+  every driver polls — STATUS in the timer, DATA_IN in the GPIO —
+  because `timer_irq` had nowhere to go; this is the block it was
+  waiting for. What the CPU does with `irq` (trap entry, CSR
+  state) is deliberately not decided here: the controller only
+  has to present one honest line and a claim path.
+- **Eight level sources, latched pending, claim clears.** PENDING
+  0x00 / ENABLE 0x04 / CLAIM 0x08 / CTRL 0x0C / STATUS 0x10. A
+  pending bit sets on any edge where its `irq_in` line is high,
+  enabled or not, so masking never loses an interrupt — the same
+  promise the timer's latched match flag makes. CLAIM is the only
+  clear path: reading it returns id+1 of the highest-priority
+  pending-and-enabled source (lowest index wins, so the timer on
+  source 0 outranks everything later) and clears that bit on the
+  edge ending the read. id+1 makes 0 mean "nothing to claim"
+  without a separate valid bit. A pending-but-disabled source is
+  never claimed and never cleared by CLAIM.
+- **Two gates, both closed at reset.** Per-source ENABLE plus a
+  CTRL global_enable, and `irq` is combinational from the latched
+  state: global & |(PENDING & ENABLE). Reset clears all three
+  registers, so no irq can leave the controller until software
+  has set ENABLE and then opened the gate; unmasking an
+  already-pending source raises irq immediately, with no extra
+  cycle. STATUS snapshots the active set (PENDING & ENABLE) with
+  the irq bit, so a driver can see why the line is up in one load.
+- **Level semantics are stated, not hidden.** The claim clear
+  wins over the pending latch on the claim edge even if the line
+  is still high, and a line software has not cleared at the
+  device — `timer_irq` stays high until the timer's STATUS is
+  cleared — re-latches into PENDING on the very next edge and
+  will be claimed again. The controller cannot tell "still
+  asserted" from "asserted again" and does not pretend to; the
+  driver contract is claim, clear at the device, then re-enable.
+  Holding `mem_read` on CLAIM claims one source per cycle; the
+  contract is a single LW.
+- **Verification: 50/50 on the new testbench**
+  (`tb/irq_ctrl_tb.v`): reset state, pending latching while
+  disabled, each gate holding irq low on its own, STATUS active
+  set with and without the irq bit, CLAIM id+1 clearing exactly
+  one bit, ENABLE/CTRL readback width, latch latency measured at
+  exactly 1 cycle (irq low before the latch edge, high on it),
+  priority with sources 2 and 5 pending together, CLAIM on empty,
+  disabled source skipped and kept, unmask raising irq at once,
+  held-high source re-latching the cycle after its claim,
+  read-only and unmapped offsets, `mem_read` gating, reset
+  mid-run and working again. All older suites still pass:
+  pipeline regs 23/23, I-cache 139/139, D-cache 201/201, matmul
+  standalone 245/245, full CPU 1232/1232, mmat CPU 17/17, UART TX
+  standalone 69/69, UART CPU 13/13, SPI standalone 32/32, SPI CPU
+  21/21, timer standalone 33/33, timer CPU 14/14, GPIO standalone
+  34/34, GPIO CPU 16/16, demo 68/68. Next: wire the controller
+  into MEM at 0x90000000 with `timer_irq` on source 0.
+
 ## Day 15 — GPIO wired into MEM (28 Dec 2026)
 
 - **The Day 14 GPIO now sits in MEM at 0x70000000**, gated by a new

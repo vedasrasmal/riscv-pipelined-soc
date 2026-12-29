@@ -1,8 +1,9 @@
 # RV32I Pipelined SoC
 
 A 5-stage pipelined RV32I system-on-chip in Verilog, with direct-mapped
-caches, a memory-mapped 4x4 matrix-multiply accelerator, and UART/SPI/timer/GPIO
-peripherals — built up from a verified single-cycle CPU.
+caches, a memory-mapped 4x4 matrix-multiply accelerator, UART/SPI/timer/GPIO
+peripherals, and a standalone interrupt controller — built up from a verified
+single-cycle CPU.
 
 ## Status
 
@@ -25,6 +26,7 @@ the pipeline is built from.
 | End-to-end demo (stage A/B, `mmat`, print C in decimal over UART) | Done — 68/68 checks pass, 57 bytes verified on the wire, see below |
 | 32-bit timer (count/compare, one-shot + auto-reload, maskable irq) | Done — standalone 33/33, COMPARE=10 fires in a measured 11 cycles, wired into MEM at 0x60000000 on Day 13, CPU test 14/14, see below |
 | 32-bit GPIO (direction, atomic set/clear/toggle, synchronised inputs) | Done — standalone 34/34, input latency measured at 2 cycles, wired into MEM at 0x70000000 on Day 15, CPU test 16/16, see below |
+| Interrupt controller (8 sources, latched pending, priority claim) | Done standalone 50/50 on Day 16, latch latency measured at 1 cycle; wiring into MEM at 0x90000000 (timer_irq on source 0) is next |
 
 Phase 3 (caches) is done — I-cache (Day 3) and D-cache (Day 4). Phase 4
 (accelerator) is done — the accelerator module (Day 5) and the custom
@@ -52,11 +54,19 @@ same standalone-then-wire order, and Day 15 wires it into MEM at
 0x70000000: a CPU program stages DATA_OUT while the pins are
 inputs, reveals the output nibble with DIR, changes single pins
 with SET/CLEAR/TOGGLE, and the D-cache counters prove every GPIO
-load bypassed the cache.
+load bypassed the cache. Day 16 builds an 8-source interrupt
+controller as a standalone module (PENDING/ENABLE/CLAIM/CTRL/STATUS,
+latched pending, per-source mask plus a global gate, priority claim
+returning id+1), the same standalone-then-wire order; wiring it
+into MEM at 0x90000000 with `timer_irq` on source 0 is the next
+step, and drivers poll until then.
 
 ## What is in this repo
 
-- `rtl/` — Verilog sources. `gpio.v` is the Day 14 work (32-bit
+- `rtl/` — Verilog sources. `irq_ctrl.v` is the Day 16 work
+  (8-source interrupt controller, PENDING 0x00 / ENABLE 0x04 /
+  CLAIM 0x08 / CTRL 0x0C / STATUS 0x10), standalone for now with
+  0x90000000 reserved for the wiring step; `gpio.v` is the Day 14 work (32-bit
   GPIO, DATA_OUT 0x00 / DATA_IN 0x04 / DIR 0x08 / SET 0x0C /
   CLEAR 0x10 / TOGGLE 0x14), wired into MEM at 0x70000000 on
   Day 15 with the pins leaving the SoC as `gpio_in` / `gpio_out` /
@@ -140,7 +150,14 @@ load bypassed the cache.
   DATA_IN = 0xA5 from the pins the testbench drives, and the
   testbench checks the final pins (`gpio_oe` = 0x0F, `gpio_out` =
   0x09) plus D-cache counters (1 hit / 1 miss — the one plain RAM
-  load) proving every GPIO load bypassed the cache. `tb/spi_master_tb.v` tests the SPI master on its own against a
+  load) proving every GPIO load bypassed the cache. `tb/irq_ctrl_tb.v`
+  tests the interrupt controller on its own: pending latching while
+  disabled, the per-source mask and global gate each holding `irq`
+  low, CLAIM returning id+1 and clearing exactly that bit, the
+  1-cycle latch latency measured in cycles, priority (lowest active
+  index first), a pending-but-disabled source never claimed, a level
+  source held high re-latching the cycle after its claim, unmapped
+  offsets, and reset mid-run. `tb/spi_master_tb.v` tests the SPI master on its own against a
   behavioural mode-0 slave that changes miso on falling sclk and
   captures mosi on rising sclk: full-duplex exchanges (0xA5/0x3C,
   0x00/0xFF, 0xFF/0x00), exactly 8 rising edges with cs_n low
@@ -252,6 +269,11 @@ vvp sim/gpio_tb.vvp
 iverilog -o sim/gpio_cpu_tb.vvp rtl/*.v tb/gpio_cpu_tb.v
 vvp sim/gpio_cpu_tb.vvp
 
+# Interrupt controller only (standalone: latched pending, masks,
+# priority claim, 1-cycle latch latency, held-high re-latch, reset)
+iverilog -o sim/irq_ctrl_tb.vvp rtl/irq_ctrl.v tb/irq_ctrl_tb.v
+vvp sim/irq_ctrl_tb.vvp
+
 # End-to-end demo (pipelined CPU: stage A/B, mmat, print C in decimal
 # over the UART; testbench recomputes C and the expected byte stream
 # itself and compares all 57 bytes off the wire)
@@ -277,7 +299,8 @@ with its loop's second pass at 8/8 hits), and both end in
 `TIMER TEST SUMMARY: 33/33 passed` and
 `TIMER CPU TEST SUMMARY: 14/14 passed` and
 `GPIO TEST SUMMARY: 34/34 passed` and
-`GPIO CPU TEST SUMMARY: 16/16 passed`, all ending in
+`GPIO CPU TEST SUMMARY: 16/16 passed` and
+`IRQ CTRL TEST SUMMARY: 50/50 passed`, all ending in
 `ALL TESTS PASSED`. The demo's 57 bytes on the wire are
 
 ```
