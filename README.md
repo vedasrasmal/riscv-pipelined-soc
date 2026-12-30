@@ -26,7 +26,7 @@ the pipeline is built from.
 | End-to-end demo (stage A/B, `mmat`, print C in decimal over UART) | Done — 68/68 checks pass, 57 bytes verified on the wire, see below |
 | 32-bit timer (count/compare, one-shot + auto-reload, maskable irq) | Done — standalone 33/33, COMPARE=10 fires in a measured 11 cycles, wired into MEM at 0x60000000 on Day 13, CPU test 14/14, see below |
 | 32-bit GPIO (direction, atomic set/clear/toggle, synchronised inputs) | Done — standalone 34/34, input latency measured at 2 cycles, wired into MEM at 0x70000000 on Day 15, CPU test 16/16, see below |
-| Interrupt controller (8 sources, latched pending, priority claim) | Done standalone 50/50 on Day 16, latch latency measured at 1 cycle; wiring into MEM at 0x90000000 (timer_irq on source 0) is next |
+| Interrupt controller (8 sources, latched pending, priority claim) | Done — standalone 50/50, latch latency measured at 1 cycle, wired into MEM at 0x90000000 on Day 17 (timer_irq on source 0), CPU test 18/18, see below |
 
 Phase 3 (caches) is done — I-cache (Day 3) and D-cache (Day 4). Phase 4
 (accelerator) is done — the accelerator module (Day 5) and the custom
@@ -57,16 +57,23 @@ with SET/CLEAR/TOGGLE, and the D-cache counters prove every GPIO
 load bypassed the cache. Day 16 builds an 8-source interrupt
 controller as a standalone module (PENDING/ENABLE/CLAIM/CTRL/STATUS,
 latched pending, per-source mask plus a global gate, priority claim
-returning id+1), the same standalone-then-wire order; wiring it
-into MEM at 0x90000000 with `timer_irq` on source 0 is the next
-step, and drivers poll until then.
+returning id+1), the same standalone-then-wire order, and Day 17
+wires it into MEM at 0x90000000 with `timer_irq` on source 0, the
+highest priority, and the single `irq` pin leaving the SoC: a CPU
+program lets the timer match land in PENDING behind the closed
+global gate, opens the gate, claims the interrupt, clears the
+timer flag, and claims the re-latched level line a second time.
+The CPU does not take `irq` yet (no trap entry or CSR state), so
+software claims through the controller and the pin is observed,
+not taken.
 
 ## What is in this repo
 
 - `rtl/` — Verilog sources. `irq_ctrl.v` is the Day 16 work
   (8-source interrupt controller, PENDING 0x00 / ENABLE 0x04 /
-  CLAIM 0x08 / CTRL 0x0C / STATUS 0x10), standalone for now with
-  0x90000000 reserved for the wiring step; `gpio.v` is the Day 14 work (32-bit
+  CLAIM 0x08 / CTRL 0x0C / STATUS 0x10), wired into MEM at
+  0x90000000 on Day 17 with `timer_irq` on source 0 and the `irq`
+  pin leaving the SoC; `gpio.v` is the Day 14 work (32-bit
   GPIO, DATA_OUT 0x00 / DATA_IN 0x04 / DIR 0x08 / SET 0x0C /
   CLEAR 0x10 / TOGGLE 0x14), wired into MEM at 0x70000000 on
   Day 15 with the pins leaving the SoC as `gpio_in` / `gpio_out` /
@@ -157,7 +164,17 @@ step, and drivers poll until then.
   1-cycle latch latency measured in cycles, priority (lowest active
   index first), a pending-but-disabled source never claimed, a level
   source held high re-latching the cycle after its claim, unmapped
-  offsets, and reset mid-run. `tb/spi_master_tb.v` tests the SPI master on its own against a
+  offsets, and reset mid-run. `tb/irq_cpu_tb.v` tests the controller
+  wired into the CPU (`tb/prog_irq.asm`): the driver unmasks source
+  0 behind the closed global gate, starts a timer one-shot, reads
+  STATUS = 0x001 after the match (active bit set, irq bit still 0),
+  opens CTRL and reads STATUS = 0x101 on the very next load, claims
+  1, clears the timer flag, claims the re-latched level line for 1
+  again, then reads PENDING/STATUS = 0 and CLAIM on empty = 0; the
+  testbench checks the `timer_irq` and SoC `irq` pins rose and fell
+  again, plus D-cache counters (1 hit / 1 miss — the one plain RAM
+  load) proving every controller load bypassed the cache.
+  `tb/spi_master_tb.v` tests the SPI master on its own against a
   behavioural mode-0 slave that changes miso on falling sclk and
   captures mosi on rising sclk: full-duplex exchanges (0xA5/0x3C,
   0x00/0xFF, 0xFF/0x00), exactly 8 rising edges with cs_n low
@@ -274,6 +291,12 @@ vvp sim/gpio_cpu_tb.vvp
 iverilog -o sim/irq_ctrl_tb.vvp rtl/irq_ctrl.v tb/irq_ctrl_tb.v
 vvp sim/irq_ctrl_tb.vvp
 
+# Interrupt controller wired into MEM (pipelined CPU: timer match
+# behind the closed gate, gate open, claim, re-latch, claim again,
+# irq pin, D-cache bypass counters)
+iverilog -o sim/irq_cpu_tb.vvp rtl/*.v tb/irq_cpu_tb.v
+vvp sim/irq_cpu_tb.vvp
+
 # End-to-end demo (pipelined CPU: stage A/B, mmat, print C in decimal
 # over the UART; testbench recomputes C and the expected byte stream
 # itself and compares all 57 bytes off the wire)
@@ -300,7 +323,8 @@ with its loop's second pass at 8/8 hits), and both end in
 `TIMER CPU TEST SUMMARY: 14/14 passed` and
 `GPIO TEST SUMMARY: 34/34 passed` and
 `GPIO CPU TEST SUMMARY: 16/16 passed` and
-`IRQ CTRL TEST SUMMARY: 50/50 passed`, all ending in
+`IRQ CTRL TEST SUMMARY: 50/50 passed` and
+`IRQ CPU TEST SUMMARY: 18/18 passed`, all ending in
 `ALL TESTS PASSED`. The demo's 57 bytes on the wire are
 
 ```

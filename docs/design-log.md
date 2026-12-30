@@ -3,6 +3,47 @@
 Every non-obvious choice in this build, with its reasoning, so a reader
 sees thinking, not copying. Newest entries first.
 
+## Day 17 — interrupt controller wired into MEM (30 Dec 2026)
+
+- **The Day 16 controller is wired in exactly like every peripheral
+  before it.** An `is_irq` decode on addr[31:28] = 4'h9 joins
+  `is_periph`, so loads/stores to 0x90000000 bypass data_mem and
+  the D-cache (a cached PENDING or STATUS would never see the
+  interrupt), the read mux gains one arm, and `irq_ctrl` is
+  instantiated in MEM with `timer_irq` on source 0 — the highest
+  priority — and the single `irq` pin leaving the SoC. Sources
+  1-7 are tied low until a later peripheral claims one, so PENDING
+  bits [7:1] can never set in this build. The new top-level port
+  is an output only, so every older testbench compiles untouched.
+- **The CPU still does not take the interrupt.** There is no trap
+  entry, no CSR state, no mepc/mcause — that is a deliberate scope
+  cut, stated in the RTL header. Software claims through the
+  controller (CLAIM returns id+1 and clears the bit on the edge
+  ending the load's MEM cycle) and the `irq` pin is observed, not
+  taken. Wiring the pin to a trap path is the natural next step,
+  but it changes the pipeline, so it gets its own day.
+- **Verification: 18/18 on the new testbench** (`tb/irq_cpu_tb.v`
+  running `tb/prog_irq.asm`, program reached end in a measured 69
+  cycles): PENDING/ENABLE/CTRL reset state, ENABLE readback, the
+  timer match landing in PENDING behind the closed global gate
+  (STATUS = 0x001, active bit set, irq bit 0), opening CTRL and
+  reading STATUS = 0x101 on the very next load (irq rises with no
+  extra cycle once the bit is latched), first CLAIM = 1, second
+  CLAIM = 1 again because the level line re-latched while the
+  timer flag was still set — the documented claim,
+  clear-at-the-device contract, now proven end-to-end through the
+  CPU — then PENDING/STATUS drained to 0, CLAIM on empty = 0,
+  plain RAM load = 42, `timer_irq` and SoC `irq` pins rose and
+  fell, and D-cache counters 1 hit / 1 miss (the RAM load only)
+  proving every controller load bypassed the cache. All older
+  suites still pass: pipeline regs 23/23, I-cache 139/139,
+  D-cache 201/201, matmul standalone 245/245, full CPU 1232/1232,
+  mmat CPU 17/17, UART TX standalone 69/69, UART CPU 13/13, SPI
+  standalone 32/32, SPI CPU 21/21, timer standalone 33/33, timer
+  CPU 14/14, GPIO standalone 34/34, GPIO CPU 16/16, irq standalone
+  50/50, demo 68/68. Next candidates: trap entry for `irq`, or a
+  second interrupt source (UART/SPI/GPIO) on sources 1-3.
+
 ## Day 16 — interrupt controller standalone (29 Dec 2026)
 
 - **The interrupt controller is the next part, in the same order
