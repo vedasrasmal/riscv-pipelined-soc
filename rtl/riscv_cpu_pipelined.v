@@ -46,8 +46,12 @@
 //         wires the Day 16 interrupt controller (PENDING/ENABLE/
 //         CLAIM/CTRL/STATUS at 0x90000000) with timer_irq on
 //         source 0, the highest priority, and the single irq pin
-//         leaving the SoC; sources 1-7 are tied low until a later
-//         peripheral claims one. The CPU does not take the irq yet
+//         leaving the SoC. Day 18 claims two more sources: UART
+//         tx_done on source 1 and SPI done on source 2, each a
+//         level line the driver clears at the device by writing
+//         1 to that peripheral's STATUS bit 1 (write-1-to-clear,
+//         added the same day); sources 3-7 stay tied low. The CPU
+//         does not take the irq yet
 //         (no trap entry/CSR state) -- software claims through the
 //         controller, and the pin is observed, not taken.
 //         Every peripheral window bypasses
@@ -569,6 +573,7 @@ module riscv_cpu_pipelined #(
     // sending a byte is fire-and-poll, not launch-and-wait. The
     // serial line leaves the SoC as uart_tx_line.
     wire [31:0] uart_read_data;
+    wire        uart_irq;
     uart_tx u_uart (
         .clk(clk),
         .rst(rst),
@@ -578,7 +583,8 @@ module riscv_cpu_pipelined #(
         .mem_read(mem_mem_read && is_uart),
         .read_data(uart_read_data),
         .tx(uart_tx_line),
-        .busy(uart_busy)
+        .busy(uart_busy),
+        .irq(uart_irq)
     );
 
     // ---- SPI master (MEM stage, Day 11) ----------------------------------
@@ -589,6 +595,7 @@ module riscv_cpu_pipelined #(
     // module itself, so no pipeline stall is needed -- fire-and-poll,
     // not launch-and-wait. The pins leave the SoC as spi_*.
     wire [31:0] spi_read_data;
+    wire        spi_irq;
     spi_master u_spi (
         .clk(clk),
         .rst(rst),
@@ -601,7 +608,8 @@ module riscv_cpu_pipelined #(
         .mosi(spi_mosi),
         .miso(spi_miso),
         .cs_n(spi_cs_n),
-        .busy(spi_busy)
+        .busy(spi_busy),
+        .irq(spi_irq)
     );
 
     // ---- timer (MEM stage, Day 13) ---------------------------------------
@@ -649,9 +657,11 @@ module riscv_cpu_pipelined #(
     // ---- interrupt controller (MEM stage, Day 17) ------------------------
     // The Day 16 standalone controller, wired exactly like the other
     // peripherals: ENABLE/CTRL with SW, PENDING/CLAIM/STATUS with LW.
-    // timer_irq is source 0, the highest priority; sources 1-7 are
-    // tied low until a later peripheral claims one, so PENDING bits
-    // [7:1] can never set in this build. No pipeline stall -- a
+    // timer_irq is source 0, the highest priority; since Day 18
+    // UART tx_done is source 1 and SPI done is source 2, and
+    // sources 3-7 are tied low until a later peripheral claims
+    // one, so PENDING bits [7:3] can never set in this build.
+    // No pipeline stall -- a
     // CLAIM load clears its pending bit on the edge ending its MEM
     // cycle, like every other peripheral access. The single irq pin
     // leaves the SoC; the CPU does not take it yet (no trap entry or
@@ -669,7 +679,7 @@ module riscv_cpu_pipelined #(
         .mem_write(mem_mem_write && is_irq),
         .mem_read(mem_mem_read && is_irq),
         .read_data(irq_read_data),
-        .irq_in({7'b0000000, timer_irq}),
+        .irq_in({5'b00000, spi_irq, uart_irq, timer_irq}),
         .irq(irq)
     );
 

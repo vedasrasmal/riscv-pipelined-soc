@@ -7,16 +7,21 @@
 // style as matmul_accel.v so the Day 8 wiring is a copy of the Day 6
 // pattern: clk, synchronous active-high rst, 32-bit addr (only addr[7:0]
 // decoded), 32-bit write_data, mem_write, mem_read, 32-bit read_data,
-// plus tx (serial line, idle high) and busy.
+// plus tx (serial line, idle high), busy, and (Day 18) irq, the
+// level tx_done line feeding source 1 of the interrupt controller.
 //
 // Register map — offsets inside the UART window (base 0x40000000,
 // reserved on Day 7, wired on Day 8; only addr[7:0] decoded here):
 //   0x00  TX_DATA — write a byte to transmit (only write_data[7:0]
 //                    used). Write-only: reads return 0.
-//   0x04  STATUS  — read-only: bit 0 = busy (1 while a byte is being
-//                    sent), bit 1 = tx_done, latched since the last
-//                    byte finished (cleared by starting a new byte,
-//                    and by reset).
+//   0x04  STATUS  — bit 0 = busy (read-only, 1 while a byte is
+//                    being sent), bit 1 = tx_done, latched since the
+//                    last byte finished. tx_done clears three ways:
+//                    starting a new byte, reset, and (Day 18)
+//                    writing 1 to STATUS bit 1 (write-1-to-clear,
+//                    writing 0 leaves it set) so an interrupt
+//                    driver can clear it at the device after
+//                    claiming source 1 of the interrupt controller.
 //   anything else — read 0, writes ignored.
 // Only word accesses are decoded — the driver must use SW/LW.
 //
@@ -51,7 +56,8 @@ module uart_tx #(
     input  wire        mem_read,      // 1 = load this cycle (gates read_data)
     output wire [31:0] read_data,     // loaded value (word)
     output wire        tx,            // serial line, idle high
-    output wire        busy           // 1 while a byte is being sent
+    output wire        busy,          // 1 while a byte is being sent
+    output wire        irq            // tx_done level (Day 18)
 );
 
     localparam IDLE = 1'b0;
@@ -68,6 +74,7 @@ module uart_tx #(
 
     assign tx   = tx_r;
     assign busy = (state == SEND);
+    assign irq  = done_r;
 
     // ---- combinational read -------------------------------------------------
     // Mirrors matmul_accel.v: read_data is 0 when the CPU is not loading,
@@ -94,6 +101,13 @@ module uart_tx #(
             tx_r      <= 1'b1;
             done_r    <= 1'b0;
         end else begin
+            // Write-1-to-clear tx_done (Day 18). Independent of the
+            // transmit state machine, so a clear mid-frame cannot
+            // disturb bit timing; the completion set below is the
+            // later assignment, so a finish on the same edge wins
+            // over a simultaneous clear and the event is not lost.
+            if (mem_write && (off == 8'h04) && write_data[1])
+                done_r <= 1'b0;
             // A write to TX_DATA while idle starts a frame; while busy
             // it is ignored and the running byte is untouched.
             if (mem_write && (off == 8'h00) && (state == IDLE)) begin

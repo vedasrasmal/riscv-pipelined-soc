@@ -10,7 +10,9 @@
 // style as uart_tx.v / matmul_accel.v so that wiring is a copy of the
 // Day 8 pattern: clk, synchronous active-high rst, 32-bit addr (only
 // addr[7:0] decoded), 32-bit write_data, mem_write, mem_read, 32-bit
-// read_data, plus the SPI pins sclk / mosi / miso / cs_n and busy.
+// read_data, plus the SPI pins sclk / mosi / miso / cs_n, busy, and
+// (Day 18) irq, the level done line feeding source 2 of the
+// interrupt controller.
 //
 // Register map — offsets inside the SPI window (base 0x50000000,
 // reserved on Day 8, wired in on Day 11; only addr[7:0] decoded here):
@@ -18,10 +20,14 @@
 //                  write_data[7:0] used); read returns the byte
 //                  received during the last completed transfer
 //                  (0 before the first one, and after reset).
-//   0x04  STATUS — read-only: bit 0 = busy (1 while a transfer is
+//   0x04  STATUS — bit 0 = busy (read-only, 1 while a transfer is
 //                  running), bit 1 = done, latched since the last
-//                  transfer finished (cleared by starting a new
-//                  transfer, and by reset).
+//                  transfer finished. done clears three ways:
+//                  starting a new transfer, reset, and (Day 18)
+//                  writing 1 to STATUS bit 1 (write-1-to-clear,
+//                  writing 0 leaves it set) so an interrupt
+//                  driver can clear it at the device after
+//                  claiming source 2 of the interrupt controller.
 //   anything else — read 0, writes ignored.
 // Only word accesses are decoded — the driver must use SW/LW.
 //
@@ -59,7 +65,8 @@ module spi_master #(
     output wire        mosi,          // master out, MSB first
     input  wire        miso,          // master in, sampled on rising sclk
     output wire        cs_n,          // chip select, active low
-    output wire        busy           // 1 while a transfer is running
+    output wire        busy,          // 1 while a transfer is running
+    output wire        irq            // done level (Day 18)
 );
 
     localparam IDLE = 1'b0;
@@ -83,6 +90,7 @@ module spi_master #(
     assign mosi = mosi_r;
     assign cs_n = cs_n_r;
     assign busy = (state == RUN);
+    assign irq  = done_r;
 
     // ---- combinational read -------------------------------------------------
     // Mirrors uart_tx.v: read_data is 0 when the CPU is not loading.
@@ -116,6 +124,14 @@ module spi_master #(
             cs_n_r    <= 1'b1;
             done_r    <= 1'b0;
         end else begin
+            // Write-1-to-clear done (Day 18). Independent of the
+            // transfer state machine, so a clear mid-transfer
+            // cannot disturb sclk timing; the completion set below
+            // is the later assignment, so a finish on the same edge
+            // wins over a simultaneous clear and the event is not
+            // lost.
+            if (mem_write && (off == 8'h04) && write_data[1])
+                done_r <= 1'b0;
             // A write to TXRX while idle starts a transfer; while busy
             // it is ignored and the running byte is untouched.
             if (mem_write && (off == 8'h00) && (state == IDLE)) begin
