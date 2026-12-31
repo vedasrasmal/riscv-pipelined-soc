@@ -2,7 +2,8 @@
 
 A 5-stage pipelined RV32I system-on-chip in Verilog, with direct-mapped
 caches, a memory-mapped 4x4 matrix-multiply accelerator, UART/SPI/timer/GPIO
-peripherals, and a standalone interrupt controller — built up from a verified
+peripherals, and an interrupt controller fed by the timer, UART and SPI —
+built up from a verified
 single-cycle CPU.
 
 ## Status
@@ -26,7 +27,7 @@ the pipeline is built from.
 | End-to-end demo (stage A/B, `mmat`, print C in decimal over UART) | Done — 68/68 checks pass, 57 bytes verified on the wire, see below |
 | 32-bit timer (count/compare, one-shot + auto-reload, maskable irq) | Done — standalone 33/33, COMPARE=10 fires in a measured 11 cycles, wired into MEM at 0x60000000 on Day 13, CPU test 14/14, see below |
 | 32-bit GPIO (direction, atomic set/clear/toggle, synchronised inputs) | Done — standalone 34/34, input latency measured at 2 cycles, wired into MEM at 0x70000000 on Day 15, CPU test 16/16, see below |
-| Interrupt controller (8 sources, latched pending, priority claim) | Done — standalone 50/50, latch latency measured at 1 cycle, wired into MEM at 0x90000000 on Day 17 (timer_irq on source 0), CPU test 18/18, see below |
+| Interrupt controller (8 sources, latched pending, priority claim) | Done — standalone 50/50, latch latency measured at 1 cycle, wired into MEM at 0x90000000 on Day 17 (timer_irq on source 0), CPU test 18/18; UART tx_done on source 1 and SPI done on source 2 on Day 18, CPU test 18/18, see below |
 
 Phase 3 (caches) is done — I-cache (Day 3) and D-cache (Day 4). Phase 4
 (accelerator) is done — the accelerator module (Day 5) and the custom
@@ -63,6 +64,15 @@ highest priority, and the single `irq` pin leaving the SoC: a CPU
 program lets the timer match land in PENDING behind the closed
 global gate, opens the gate, claims the interrupt, clears the
 timer flag, and claims the re-latched level line a second time.
+Day 18 claims two more sources — UART `tx_done` on source 1 and
+SPI `done` on source 2 — and adds write-1-to-clear on STATUS
+bit 1 in both peripherals, because until then those flags cleared
+only when the next byte started, so a claimed level interrupt
+could never drain: a CPU program starts a UART byte and an SPI
+transfer back to back, waits until both are pending at once,
+claims the UART first (source 1 outranks source 2), clears each
+flag at its device, claims each re-latched line again, and ends
+with PENDING/STATUS and both peripheral STATUS registers at 0.
 The CPU does not take `irq` yet (no trap entry or CSR state), so
 software claims through the controller and the pin is observed,
 not taken.
@@ -73,7 +83,9 @@ not taken.
   (8-source interrupt controller, PENDING 0x00 / ENABLE 0x04 /
   CLAIM 0x08 / CTRL 0x0C / STATUS 0x10), wired into MEM at
   0x90000000 on Day 17 with `timer_irq` on source 0 and the `irq`
-  pin leaving the SoC; `gpio.v` is the Day 14 work (32-bit
+  pin leaving the SoC, with UART `tx_done` on source 1 and SPI
+  `done` on source 2 since Day 18 (each cleared at the device by
+  writing 1 to that peripheral's STATUS bit 1); `gpio.v` is the Day 14 work (32-bit
   GPIO, DATA_OUT 0x00 / DATA_IN 0x04 / DIR 0x08 / SET 0x0C /
   CLEAR 0x10 / TOGGLE 0x14), wired into MEM at 0x70000000 on
   Day 15 with the pins leaving the SoC as `gpio_in` / `gpio_out` /
@@ -103,7 +115,8 @@ not taken.
   the test programs (`.asm` + `.hex`; four differential programs plus
   `prog_matmul` for the custom instruction, `prog_uart` for the UART
   in MEM, `prog_spi` for the SPI master in MEM, `prog_timer` for the
-  timer in MEM, `prog_gpio` for the GPIO in MEM, and `prog_demo`
+  timer in MEM, `prog_gpio` for the GPIO in MEM, `prog_irq` and
+  `prog_irq_src` for the interrupt controller in MEM, and `prog_demo`
   for the end-to-end demo). Every check prints PASS
   or FAIL, and the run ends non-zero (`$fatal`) if anything fails.
   `tb/demo_e2e_tb.v` runs the Day 9 demo (`tb/prog_demo.asm`): the
@@ -174,6 +187,18 @@ not taken.
   testbench checks the `timer_irq` and SoC `irq` pins rose and fell
   again, plus D-cache counters (1 hit / 1 miss — the one plain RAM
   load) proving every controller load bypassed the cache.
+  `tb/irq_src_cpu_tb.v` tests the Day 18 sources wired into the
+  CPU (`tb/prog_irq_src.asm`): the driver unmasks sources 1 and 2,
+  opens the global gate, starts a UART byte and an SPI transfer
+  back to back, waits until both are pending (STATUS = 0x106),
+  claims 2 (UART, source 1) before 3 (SPI, source 2) — priority
+  proven end-to-end — clears each flag write-1-to-clear at its
+  device, claims each re-latched level line again, then reads
+  PENDING/STATUS = 0, CLAIM on empty = 0 and both peripheral
+  STATUS registers = 0; the testbench checks the SoC `irq` pin
+  rose and fell again, plus D-cache counters (0 hits / 0 misses —
+  the program makes no RAM load) proving every peripheral load
+  bypassed the cache.
   `tb/spi_master_tb.v` tests the SPI master on its own against a
   behavioural mode-0 slave that changes miso on falling sclk and
   captures mosi on rising sclk: full-duplex exchanges (0xA5/0x3C,
@@ -297,6 +322,12 @@ vvp sim/irq_ctrl_tb.vvp
 iverilog -o sim/irq_cpu_tb.vvp rtl/*.v tb/irq_cpu_tb.v
 vvp sim/irq_cpu_tb.vvp
 
+# UART/SPI interrupt sources (pipelined CPU: both pending at once,
+# priority claim UART before SPI, write-1-to-clear at each device,
+# re-latch claims, D-cache bypass counters)
+iverilog -o sim/irq_src_cpu_tb.vvp rtl/*.v tb/irq_src_cpu_tb.v
+vvp sim/irq_src_cpu_tb.vvp
+
 # End-to-end demo (pipelined CPU: stage A/B, mmat, print C in decimal
 # over the UART; testbench recomputes C and the expected byte stream
 # itself and compares all 57 bytes off the wire)
@@ -324,7 +355,8 @@ with its loop's second pass at 8/8 hits), and both end in
 `GPIO TEST SUMMARY: 34/34 passed` and
 `GPIO CPU TEST SUMMARY: 16/16 passed` and
 `IRQ CTRL TEST SUMMARY: 50/50 passed` and
-`IRQ CPU TEST SUMMARY: 18/18 passed`, all ending in
+`IRQ CPU TEST SUMMARY: 18/18 passed` and
+`IRQ SRC CPU TEST SUMMARY: 18/18 passed`, all ending in
 `ALL TESTS PASSED`. The demo's 57 bytes on the wire are
 
 ```

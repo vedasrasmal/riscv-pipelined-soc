@@ -3,6 +3,58 @@
 Every non-obvious choice in this build, with its reasoning, so a reader
 sees thinking, not copying. Newest entries first.
 
+## Day 18 — UART and SPI interrupt sources (31 Dec 2026)
+
+- **Sources 1 and 2 are claimed, in the order the peripherals
+  were built.** UART `tx_done` feeds source 1 and SPI `done`
+  feeds source 2 of the Day 16 controller, below the timer on
+  source 0, so with several sources pending the claim order is
+  timer, then UART, then SPI. Each peripheral grows an `irq`
+  output that is simply its done flag as a level line, exactly
+  like `timer_irq` is the timer's match flag behind its mask;
+  sources 3-7 stay tied low. The new outputs are internal wires
+  in the top level, so no older testbench changes.
+- **Write-1-to-clear had to land in the same part, or the
+  sources could never drain.** Before Day 18, `tx_done`/`done`
+  cleared only when the next byte started (or on reset). Wired
+  into a level-sensitive controller as-is, the first completed
+  byte would re-latch into PENDING after every claim forever —
+  the Day 17 re-latch behaviour with no way out. So STATUS bit 1
+  in both peripherals is now write-1-to-clear, the same contract
+  as the timer's STATUS bit 0: writing 1 clears the flag,
+  writing 0 leaves it set, and old drivers that never write
+  STATUS are unaffected (the register was read-only, so no
+  existing program could depend on the write being ignored in a
+  way that changes its result — and the full regression proves
+  none did). The clear is independent of the transmit/transfer
+  state machine, so a clear mid-frame cannot disturb bit timing,
+  and the completion set is the later assignment in the always
+  block, so a finish on the same edge as a clear wins and the
+  event is never lost.
+- **Verification: 18/18 on the new testbench**
+  (`tb/irq_src_cpu_tb.v` running `tb/prog_irq_src.asm`, program
+  reached end in a measured 157 cycles): PENDING reset state,
+  ENABLE readback = 6, a UART byte and an SPI transfer started
+  back to back (SPI finishes first, 80 cycles against the UART
+  frame's 100) both pending at once with STATUS = 0x106, first
+  CLAIM = 2 proving source 1 outranks source 2 end-to-end
+  through the CPU, the UART flag cleared write-1-to-clear at
+  the device, second CLAIM = 2 for the re-latched level line,
+  then CLAIM = 3 and 3 again for the SPI the same way,
+  PENDING/STATUS drained to 0, CLAIM on empty = 0, both
+  peripheral STATUS registers read back 0, the SoC `irq` pin
+  rose and fell, and D-cache counters 0 hits / 0 misses (the
+  program makes no RAM load) proving every peripheral load
+  bypassed the cache. All older suites still pass: pipeline
+  regs 23/23, I-cache 139/139, D-cache 201/201, matmul
+  standalone 245/245, full CPU 1232/1232, mmat CPU 17/17, UART
+  TX standalone 69/69, UART CPU 13/13, SPI standalone 32/32, SPI
+  CPU 21/21, timer standalone 33/33, timer CPU 14/14, GPIO
+  standalone 34/34, GPIO CPU 16/16, irq standalone 50/50, irq
+  CPU 18/18, demo 68/68. Next candidate: trap entry for `irq`
+  (the CPU still does not take it), or a GPIO edge source on
+  source 3.
+
 ## Day 17 — interrupt controller wired into MEM (30 Dec 2026)
 
 - **The Day 16 controller is wired in exactly like every peripheral
