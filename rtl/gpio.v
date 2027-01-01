@@ -30,6 +30,15 @@
 //                    bits alone. Reads as 0.
 //   0x14  TOGGLE   — write 1s to flip those DATA_OUT bits; 0s leave
 //                    bits alone. Reads as 0.
+//   0x18  IRQ_EN   — read/write per-pin rising-edge interrupt
+//                    enable (Day 19). Gates only the irq line;
+//                    IRQ_STATUS latches edges either way, so
+//                    software can also poll for edges.
+//   0x1C  IRQ_STATUS — latched rising edges on the synchronised
+//                    pins, one bit per pin. Write 1s to clear
+//                    those bits (write-1-to-clear); a new edge in
+//                    the same cycle as a clear wins, so an edge
+//                    is never lost to a racing clear.
 //   anything else — read 0, writes ignored.
 // Only word accesses are decoded — the driver must use SW/LW.
 //
@@ -56,8 +65,23 @@
 // switch still bounces in DATA_IN, just 2 cycles late. Reset
 // clears the latch, DIR and both synchroniser flops, so after
 // reset every pin is an input reading 0 until the synchroniser
-// refills. There is no pin-change interrupt in v1: drivers poll
-// DATA_IN, the same poll-first order as the timer's STATUS.
+// refills.
+//
+// Pin-change interrupt (Day 19): a rising edge is detected on the
+// synchronised level (sync2 against its previous value, never on
+// the raw pin, so a metastable first flop cannot fire it), latched
+// into IRQ_STATUS, and the irq line is |(IRQ_STATUS & IRQ_EN).
+// A pin raised at a negedge therefore reaches DATA_IN after 2
+// edges and raises irq after 3 (measured in tb/gpio_tb.v): sync1,
+// sync2, then the edge latch. Falling edges never latch. Because
+// the latch is level-held until cleared, the driver contract is
+// the Day 17/18 one: claim at the controller, clear IRQ_STATUS
+// here, claim the re-latched controller bit, then it drains.
+// Enabling a pin whose edge already latched raises irq at once —
+// clear IRQ_STATUS before enabling if stale edges do not count.
+// There is no falling-edge or level mode in v1, and no debounce:
+// a bouncing switch latches its first rising edge and, if cleared
+// mid-bounce, can latch again.
 //=============================================================================
 
 `timescale 1ns / 1ps
@@ -72,13 +96,20 @@ module gpio (
     output wire [31:0] read_data,     // loaded value (word)
     input  wire [31:0] gpio_in,       // pin levels from the pads
     output wire [31:0] gpio_out,      // latch masked by DIR, to the pads
-    output wire [31:0] gpio_oe        // 1 = pad drives gpio_out
+    output wire [31:0] gpio_oe,       // 1 = pad drives gpio_out
+    output wire        irq            // |(IRQ_STATUS & IRQ_EN) (Day 19)
 );
 
     reg [31:0] data_out_r;
     reg [31:0] dir_r;
     reg [31:0] sync1_r;               // first synchroniser flop
     reg [31:0] sync2_r;               // second flop: what DATA_IN reads
+    reg [31:0] sync2_prev_r;          // sync2 one cycle ago (edge detect)
+    reg [31:0] irq_en_r;              // per-pin rising-edge enable
+    reg [31:0] irq_status_r;          // latched rising edges, W1C
+
+    wire [31:0] rising = sync2_r & ~sync2_prev_r;
+    assign irq = |(irq_status_r & irq_en_r);
 
     wire [7:0] off = addr[7:0];
 
@@ -98,6 +129,10 @@ module gpio (
             read_data_r = sync2_r;
         end else if (off == 8'h08) begin
             read_data_r = dir_r;
+        end else if (off == 8'h18) begin
+            read_data_r = irq_en_r;
+        end else if (off == 8'h1C) begin
+            read_data_r = irq_status_r;
         end else begin
             read_data_r = 32'd0;
         end
@@ -107,13 +142,23 @@ module gpio (
     // ---- clocked: latch, direction, atomic bit ops, synchroniser ------------
     always @(posedge clk) begin
         if (rst) begin
-            data_out_r <= 32'd0;
-            dir_r      <= 32'd0;
-            sync1_r    <= 32'd0;
-            sync2_r    <= 32'd0;
+            data_out_r   <= 32'd0;
+            dir_r        <= 32'd0;
+            sync1_r      <= 32'd0;
+            sync2_r      <= 32'd0;
+            sync2_prev_r <= 32'd0;
+            irq_en_r     <= 32'd0;
+            irq_status_r <= 32'd0;
         end else begin
-            sync1_r <= gpio_in;
-            sync2_r <= sync1_r;
+            sync1_r      <= gpio_in;
+            sync2_r      <= sync1_r;
+            sync2_prev_r <= sync2_r;
+            // Edge latch with write-1-to-clear; a same-cycle edge
+            // wins over the clear, as in uart_tx/spi_master (Day 18).
+            if (mem_write && off == 8'h1C)
+                irq_status_r <= (irq_status_r & ~write_data) | rising;
+            else
+                irq_status_r <= irq_status_r | rising;
             if (mem_write) begin
                 case (off)
                     8'h00: data_out_r <= write_data;
@@ -121,7 +166,8 @@ module gpio (
                     8'h0C: data_out_r <= data_out_r |  write_data;
                     8'h10: data_out_r <= data_out_r & ~write_data;
                     8'h14: data_out_r <= data_out_r ^  write_data;
-                    default: ;   // DATA_IN and unmapped: writes ignored
+                    8'h18: irq_en_r   <= write_data;
+                    default: ;   // DATA_IN/IRQ_STATUS handled above, rest ignored
                 endcase
             end
         end

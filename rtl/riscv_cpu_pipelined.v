@@ -50,7 +50,10 @@
 //         tx_done on source 1 and SPI done on source 2, each a
 //         level line the driver clears at the device by writing
 //         1 to that peripheral's STATUS bit 1 (write-1-to-clear,
-//         added the same day); sources 3-7 stay tied low. The CPU
+//         added the same day). Day 19 claims source 3 for GPIO
+//         rising edges (per-pin IRQ_EN/IRQ_STATUS in the GPIO
+//         window, edge latched at the device, cleared there
+//         write-1-to-clear); sources 4-7 stay tied low. The CPU
 //         does not take the irq yet
 //         (no trap entry/CSR state) -- software claims through the
 //         controller, and the pin is observed, not taken.
@@ -651,16 +654,18 @@ module riscv_cpu_pipelined #(
         .read_data(gpio_read_data),
         .gpio_in(gpio_in),
         .gpio_out(gpio_out),
-        .gpio_oe(gpio_oe)
+        .gpio_oe(gpio_oe),
+        .irq(gpio_irq)
     );
 
     // ---- interrupt controller (MEM stage, Day 17) ------------------------
     // The Day 16 standalone controller, wired exactly like the other
     // peripherals: ENABLE/CTRL with SW, PENDING/CLAIM/STATUS with LW.
     // timer_irq is source 0, the highest priority; since Day 18
-    // UART tx_done is source 1 and SPI done is source 2, and
-    // sources 3-7 are tied low until a later peripheral claims
-    // one, so PENDING bits [7:3] can never set in this build.
+    // UART tx_done is source 1 and SPI done is source 2; since
+    // Day 19 GPIO rising edges are source 3, and sources 4-7 are
+    // tied low until a later peripheral claims one, so PENDING
+    // bits [7:4] can never set in this build.
     // No pipeline stall -- a
     // CLAIM load clears its pending bit on the edge ending its MEM
     // cycle, like every other peripheral access. The single irq pin
@@ -679,7 +684,7 @@ module riscv_cpu_pipelined #(
         .mem_write(mem_mem_write && is_irq),
         .mem_read(mem_mem_read && is_irq),
         .read_data(irq_read_data),
-        .irq_in({5'b00000, spi_irq, uart_irq, timer_irq}),
+        .irq_in({4'b0000, gpio_irq, spi_irq, uart_irq, timer_irq}),
         .irq(irq)
     );
 

@@ -12,7 +12,12 @@
 // reaches DATA_IN exactly 2 edges later, not 1), DATA_IN reading
 // output pins too, DATA_IN writes ignored, full-width alternating
 // patterns, unmapped offsets, read_data gated by mem_read, and
-// reset mid-run with the GPIO working again afterwards.
+// reset mid-run with the GPIO working again afterwards. Day 19
+// adds the rising-edge interrupt: IRQ_EN/IRQ_STATUS readback,
+// edge latency measured in cycles, a masked pin latching status
+// without raising irq, falling edges latching nothing,
+// write-1-to-clear draining the line, and enabling an already
+// latched edge raising irq at once.
 //=============================================================================
 
 `timescale 1ns / 1ps
@@ -29,12 +34,14 @@ module gpio_tb;
     reg  [31:0] gpio_in = 32'd0;
     wire [31:0] gpio_out;
     wire [31:0] gpio_oe;
+    wire        gpio_irq;
 
     gpio dut (
         .clk(clk), .rst(rst), .addr(addr), .write_data(write_data),
         .mem_write(mem_write), .mem_read(mem_read),
         .read_data(read_data),
-        .gpio_in(gpio_in), .gpio_out(gpio_out), .gpio_oe(gpio_oe)
+        .gpio_in(gpio_in), .gpio_out(gpio_out), .gpio_oe(gpio_oe),
+        .irq(gpio_irq)
     );
 
     always #5 clk = ~clk;   // 10 ns clock, as in the other testbenches
@@ -175,14 +182,86 @@ module gpio_tb;
         check(gpio_out === 32'h5555_5555, "TOGGLE all gives alternating 0101 pattern");
 
         // ---- unmapped offsets + mem_read gating -------------------------------------
-        bus_read(32'h18);
-        check(rd === 32'd0, "unmapped offset 0x18 reads 0");
-        bus_write(32'h18, 32'hFFFF_FFFF);
+        bus_read(32'h20);
+        check(rd === 32'd0, "unmapped offset 0x20 reads 0");
+        bus_write(32'h20, 32'hFFFF_FFFF);
         bus_read(32'h00);
         check(rd === 32'h5555_5555, "write to unmapped offset ignored");
         @(negedge clk); addr = 32'h00; mem_read = 1'b0; #1;
         check(read_data === 32'd0, "read_data is 0 when mem_read is low");
         @(negedge clk); addr = 32'd0;
+
+        // ---- rising-edge interrupt (Day 19) -----------------------------------
+        // Start from known pins: every pin low, synchroniser and edge
+        // history settled, any earlier latched edges cleared.
+        @(negedge clk); gpio_in = 32'd0;
+        repeat (4) @(posedge clk);
+        bus_write(32'h1C, 32'hFFFF_FFFF);   // clear all latched edges
+        bus_read(32'h1C);
+        check(rd === 32'd0, "IRQ_STATUS clear after write-1-to-clear all");
+        bus_read(32'h18);
+        check(rd === 32'd0, "IRQ_EN is 0 before any enable write");
+        check(gpio_irq === 1'b0, "irq low with no latched enabled edge");
+        bus_write(32'h18, 32'h0000_0010);   // enable pin 4 only
+        bus_read(32'h18);
+        check(rd === 32'h0000_0010, "IRQ_EN reads back pin 4 enable");
+
+        // Raise pin 4 (enabled) and pin 5 (masked) together; measure
+        // how many edges until irq rises.
+        @(negedge clk); gpio_in = 32'h0000_0030;
+        sync_cycles = 0;
+        while (gpio_irq !== 1'b1 && sync_cycles < 10) begin
+            @(posedge clk); #1;
+            sync_cycles = sync_cycles + 1;
+        end
+        $display("Measured GPIO edge-to-irq latency: %0d cycles", sync_cycles);
+        check(sync_cycles == 3,
+              "rising edge raises irq exactly 3 edges later");
+        bus_read(32'h1C);
+        check(rd === 32'h0000_0030,
+              "IRQ_STATUS latched enabled and masked pins alike");
+
+        // Falling edges latch nothing and clear nothing.
+        @(negedge clk); gpio_in = 32'd0;
+        repeat (4) @(posedge clk);
+        bus_read(32'h1C);
+        check(rd === 32'h0000_0030,
+              "falling edges leave IRQ_STATUS latched");
+        check(gpio_irq === 1'b1, "irq held by latched status, pins low");
+
+        // Write-1-to-clear of the enabled pin drains the line even
+        // though the masked pin's edge is still latched.
+        bus_write(32'h1C, 32'd0);
+        bus_read(32'h1C);
+        check(rd === 32'h0000_0030,
+              "writing 0 to IRQ_STATUS clears nothing");
+        bus_write(32'h1C, 32'h0000_0010);
+        bus_read(32'h1C);
+        check(rd === 32'h0000_0020,
+              "write-1-to-clear clears only the bits written as 1");
+        check(gpio_irq === 1'b0,
+              "irq falls once the enabled edge is cleared");
+
+        // Enabling the already-latched masked edge raises irq at once.
+        bus_write(32'h18, 32'h0000_0020);
+        #1;
+        check(gpio_irq === 1'b1,
+              "enabling a latched edge raises irq immediately");
+        bus_write(32'h1C, 32'h0000_0020);
+        bus_read(32'h1C);
+        check(rd === 32'd0 && gpio_irq === 1'b0,
+              "clearing the last latched edge drains irq");
+
+        // With IRQ_EN=0 an edge still latches for polling, no irq.
+        bus_write(32'h18, 32'd0);
+        @(negedge clk); gpio_in = 32'h0000_0020;
+        repeat (4) @(posedge clk);
+        bus_read(32'h1C);
+        check(rd === 32'h0000_0020 && gpio_irq === 1'b0,
+              "masked edge latches status without raising irq");
+        @(negedge clk); gpio_in = 32'd0;
+        repeat (4) @(posedge clk);
+        bus_write(32'h1C, 32'hFFFF_FFFF);
 
         // ---- reset mid-run, then works again ------------------------------------------
         @(negedge clk); rst = 1'b1;
@@ -198,6 +277,7 @@ module gpio_tb;
         check(rd === 32'd0, "DATA_IN clear after reset (synchroniser refilling)");
         bus_read(32'h00);
         check(rd === 32'd0, "DATA_OUT clear after mid-run reset");
+        @(negedge clk); gpio_in = 32'h1234_5678;
         repeat (2) @(posedge clk);
         bus_read(32'h04);
         check(rd === 32'h1234_5678,
