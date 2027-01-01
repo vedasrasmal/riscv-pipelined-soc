@@ -3,6 +3,65 @@
 Every non-obvious choice in this build, with its reasoning, so a reader
 sees thinking, not copying. Newest entries first.
 
+## Day 19 — GPIO rising-edge interrupt source (1 Jan 2027)
+
+- **Source 3 is claimed for GPIO pin edges, the next peripheral
+  in build order.** The GPIO grows IRQ_EN (0x18, per-pin enable)
+  and IRQ_STATUS (0x1C, latched rising edges, write-1-to-clear),
+  and its `irq` output is `|(IRQ_STATUS & IRQ_EN)`, wired to
+  source 3 of the Day 16 controller below timer/UART/SPI;
+  sources 4-7 stay tied low. The output is an internal wire in
+  the top level, so no older CPU testbench changes.
+- **The edge is detected on the synchronised level, never the
+  raw pin.** Rising is `sync2 & ~sync2_prev`, so the first
+  synchroniser flop — the one that can go metastable — cannot
+  fire the interrupt, and DATA_IN and the edge detector always
+  agree about the pin level. The cost is one extra cycle: a pin
+  raised at a negedge reaches DATA_IN after 2 edges and raises
+  `irq` after a measured 3 (sync1, sync2, edge latch). Falling
+  edges never latch, and there is no debounce: a bouncing switch
+  latches its first rising edge and can latch again if cleared
+  mid-bounce, which the module header states plainly.
+- **IRQ_EN gates only the line; IRQ_STATUS always latches.**
+  Software can poll IRQ_STATUS for edges with interrupts masked,
+  the same poll-first order as every other peripheral here. The
+  consequence is stated, not hidden: enabling a pin whose edge
+  already latched raises `irq` immediately, so a driver that
+  does not want stale edges clears IRQ_STATUS before enabling —
+  both behaviours are checked in the standalone testbench. A
+  same-cycle edge wins over a write-1-to-clear, as with the
+  Day 18 completion flags, so an edge is never lost to a racing
+  clear. The drain contract is the Day 17/18 one: claim at the
+  controller, clear the edge at the GPIO, claim the re-latched
+  controller bit, then it drains — even with the pin still high,
+  because what is held is the latched edge, not the level.
+- **Verification: GPIO standalone 48/48** (34 before, 14 new
+  edge checks: IRQ_EN/IRQ_STATUS readback, edge-to-irq latency
+  measured at exactly 3 cycles, enabled and masked pins latching
+  together, falling edges leaving the latch held, write-0
+  clearing nothing, write-1-to-clear draining the line while a
+  masked edge stays latched, enabling a latched edge raising
+  `irq` at once, and a fully masked edge latching for polling)
+  **and 17/17 on the new CPU testbench**
+  (`tb/gpio_irq_cpu_tb.v` running `tb/prog_gpio_irq.asm`,
+  program reached end in a measured 53 cycles): the testbench
+  raises pin 4 only after the program's IRQ_EN write lands and
+  holds it high, STATUS = 0x108 with the edge pending, first
+  CLAIM = 4, GPIO IRQ_STATUS = 16, edge cleared at the device,
+  second CLAIM = 4 for the re-latched line, PENDING/STATUS
+  drained to 0, CLAIM on empty = 0, IRQ_STATUS = 0 with DATA_IN
+  still 16, the SoC `irq` pin rose and fell, and D-cache
+  counters 0 hits / 0 misses proving every peripheral load
+  bypassed the cache. All older suites still pass: pipeline
+  regs 23/23, I-cache 139/139, D-cache 201/201, matmul
+  standalone 245/245, full CPU 1232/1232, mmat CPU 17/17, UART
+  TX standalone 69/69, UART CPU 13/13, SPI standalone 32/32, SPI
+  CPU 21/21, timer standalone 33/33, timer CPU 14/14, GPIO CPU
+  16/16, irq standalone 50/50, irq CPU 18/18, irq sources
+  18/18, demo 68/68. Next candidate: trap entry for `irq` (the
+  CPU still does not take it) — sources 0-3 are now all claimed
+  by real peripherals.
+
 ## Day 18 — UART and SPI interrupt sources (31 Dec 2026)
 
 - **Sources 1 and 2 are claimed, in the order the peripherals

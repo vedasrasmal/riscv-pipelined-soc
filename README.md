@@ -2,7 +2,8 @@
 
 A 5-stage pipelined RV32I system-on-chip in Verilog, with direct-mapped
 caches, a memory-mapped 4x4 matrix-multiply accelerator, UART/SPI/timer/GPIO
-peripherals, and an interrupt controller fed by the timer, UART and SPI —
+peripherals, and an interrupt controller fed by the timer, UART, SPI
+and GPIO pin edges —
 built up from a verified
 single-cycle CPU.
 
@@ -26,8 +27,8 @@ the pipeline is built from.
 | SPI master (mode 0, MSB first, 8-bit) | Done — standalone 32/32, wired into MEM at 0x50000000 on Day 11, CPU test 21/21, 80 cycles/byte measured, see below |
 | End-to-end demo (stage A/B, `mmat`, print C in decimal over UART) | Done — 68/68 checks pass, 57 bytes verified on the wire, see below |
 | 32-bit timer (count/compare, one-shot + auto-reload, maskable irq) | Done — standalone 33/33, COMPARE=10 fires in a measured 11 cycles, wired into MEM at 0x60000000 on Day 13, CPU test 14/14, see below |
-| 32-bit GPIO (direction, atomic set/clear/toggle, synchronised inputs) | Done — standalone 34/34, input latency measured at 2 cycles, wired into MEM at 0x70000000 on Day 15, CPU test 16/16, see below |
-| Interrupt controller (8 sources, latched pending, priority claim) | Done — standalone 50/50, latch latency measured at 1 cycle, wired into MEM at 0x90000000 on Day 17 (timer_irq on source 0), CPU test 18/18; UART tx_done on source 1 and SPI done on source 2 on Day 18, CPU test 18/18, see below |
+| 32-bit GPIO (direction, atomic set/clear/toggle, synchronised inputs, rising-edge interrupt) | Done — standalone 48/48, input latency measured at 2 cycles, wired into MEM at 0x70000000 on Day 15, CPU test 16/16; rising-edge IRQ_EN/IRQ_STATUS on Day 19, edge-to-irq measured at 3 cycles, CPU test 17/17, see below |
+| Interrupt controller (8 sources, latched pending, priority claim) | Done — standalone 50/50, latch latency measured at 1 cycle, wired into MEM at 0x90000000 on Day 17 (timer_irq on source 0), CPU test 18/18; UART tx_done on source 1 and SPI done on source 2 on Day 18, CPU test 18/18; GPIO rising edges on source 3 on Day 19, CPU test 17/17, see below |
 
 Phase 3 (caches) is done — I-cache (Day 3) and D-cache (Day 4). Phase 4
 (accelerator) is done — the accelerator module (Day 5) and the custom
@@ -73,6 +74,12 @@ transfer back to back, waits until both are pending at once,
 claims the UART first (source 1 outranks source 2), clears each
 flag at its device, claims each re-latched line again, and ends
 with PENDING/STATUS and both peripheral STATUS registers at 0.
+Day 19 claims source 3 for GPIO rising edges: the GPIO latches a
+rising edge of a synchronised pin into IRQ_STATUS (per-pin IRQ_EN
+gates only the irq line, so edges can also be polled), holds the
+line until software clears the edge write-1-to-clear, and a CPU
+program claims the interrupt, clears the edge at the GPIO, and
+claims the re-latched controller bit before it drains.
 The CPU does not take `irq` yet (no trap entry or CSR state), so
 software claims through the controller and the pin is observed,
 not taken.
@@ -85,9 +92,11 @@ not taken.
   0x90000000 on Day 17 with `timer_irq` on source 0 and the `irq`
   pin leaving the SoC, with UART `tx_done` on source 1 and SPI
   `done` on source 2 since Day 18 (each cleared at the device by
-  writing 1 to that peripheral's STATUS bit 1); `gpio.v` is the Day 14 work (32-bit
+  writing 1 to that peripheral's STATUS bit 1) and GPIO rising
+  edges on source 3 since Day 19; `gpio.v` is the Day 14 work (32-bit
   GPIO, DATA_OUT 0x00 / DATA_IN 0x04 / DIR 0x08 / SET 0x0C /
-  CLEAR 0x10 / TOGGLE 0x14), wired into MEM at 0x70000000 on
+  CLEAR 0x10 / TOGGLE 0x14, plus IRQ_EN 0x18 / IRQ_STATUS 0x1C
+  since Day 19), wired into MEM at 0x70000000 on
   Day 15 with the pins leaving the SoC as `gpio_in` / `gpio_out` /
   `gpio_oe`; `timer.v` is the Day 12 work (32-bit
   timer, COUNT 0x00 / CTRL 0x04 / COMPARE 0x08 / STATUS 0x0C),
@@ -115,8 +124,9 @@ not taken.
   the test programs (`.asm` + `.hex`; four differential programs plus
   `prog_matmul` for the custom instruction, `prog_uart` for the UART
   in MEM, `prog_spi` for the SPI master in MEM, `prog_timer` for the
-  timer in MEM, `prog_gpio` for the GPIO in MEM, `prog_irq` and
-  `prog_irq_src` for the interrupt controller in MEM, and `prog_demo`
+  timer in MEM, `prog_gpio` for the GPIO in MEM, `prog_irq`,
+  `prog_irq_src` and `prog_gpio_irq` for the interrupt controller
+  in MEM, and `prog_demo`
   for the end-to-end demo). Every check prints PASS
   or FAIL, and the run ends non-zero (`$fatal`) if anything fails.
   `tb/demo_e2e_tb.v` runs the Day 9 demo (`tb/prog_demo.asm`): the
@@ -161,7 +171,12 @@ not taken.
   atomic SET/CLEAR/TOGGLE touching only the bits written as 1,
   switching back to input hiding but keeping the latch, the input
   synchroniser latency measured at exactly 2 cycles, DATA_IN
-  reading output pins too, unmapped offsets, and reset mid-run.
+  reading output pins too, unmapped offsets, reset mid-run, and
+  (Day 19) the rising-edge interrupt: edge-to-irq latency measured
+  at exactly 3 cycles, a masked pin latching IRQ_STATUS without
+  raising irq, falling edges latching nothing, write-1-to-clear
+  draining the line, and enabling an already-latched edge raising
+  irq at once.
   `tb/gpio_cpu_tb.v` tests the GPIO wired into the CPU
   (`tb/prog_gpio.asm`): the driver stages DATA_OUT = 0x3C while
   every pin is an input (the testbench checks `gpio_out` stayed
@@ -198,7 +213,18 @@ not taken.
   STATUS registers = 0; the testbench checks the SoC `irq` pin
   rose and fell again, plus D-cache counters (0 hits / 0 misses —
   the program makes no RAM load) proving every peripheral load
-  bypassed the cache.
+  bypassed the cache. `tb/gpio_irq_cpu_tb.v` tests the Day 19
+  source wired into the CPU (`tb/prog_gpio_irq.asm`): the driver
+  unmasks source 3, opens the global gate, enables pin 4 in the
+  GPIO, and the testbench raises pin 4 only after that enable
+  write lands and holds it high; STATUS reads 0x108, CLAIM returns
+  4, GPIO IRQ_STATUS reads 16, the edge is cleared
+  write-1-to-clear at the GPIO, the re-latched controller bit is
+  claimed for 4 again, then PENDING/STATUS = 0, CLAIM on empty =
+  0, IRQ_STATUS = 0 and DATA_IN still reads 16 (only the latched
+  edge was cleared, the pin never fell); the testbench checks the
+  SoC `irq` pin rose and fell again, plus D-cache counters (0 hits
+  / 0 misses) proving every peripheral load bypassed the cache.
   `tb/spi_master_tb.v` tests the SPI master on its own against a
   behavioural mode-0 slave that changes miso on falling sclk and
   captures mosi on rising sclk: full-duplex exchanges (0xA5/0x3C,
@@ -302,7 +328,8 @@ iverilog -o sim/timer_cpu_tb.vvp rtl/*.v tb/timer_cpu_tb.v
 vvp sim/timer_cpu_tb.vvp
 
 # GPIO only (standalone: staged latch masked by DIR, atomic
-# set/clear/toggle, 2-cycle input synchroniser, reset mid-run)
+# set/clear/toggle, 2-cycle input synchroniser, 3-cycle edge irq,
+# reset mid-run)
 iverilog -o sim/gpio_tb.vvp rtl/gpio.v tb/gpio_tb.v
 vvp sim/gpio_tb.vvp
 
@@ -328,6 +355,11 @@ vvp sim/irq_cpu_tb.vvp
 iverilog -o sim/irq_src_cpu_tb.vvp rtl/*.v tb/irq_src_cpu_tb.v
 vvp sim/irq_src_cpu_tb.vvp
 
+# GPIO interrupt source (pipelined CPU: pin 4 rising edge claimed
+# on source 3, cleared at the GPIO, re-latch claimed, D-cache bypass)
+iverilog -o sim/gpio_irq_cpu_tb.vvp rtl/*.v tb/gpio_irq_cpu_tb.v
+vvp sim/gpio_irq_cpu_tb.vvp
+
 # End-to-end demo (pipelined CPU: stage A/B, mmat, print C in decimal
 # over the UART; testbench recomputes C and the expected byte stream
 # itself and compares all 57 bytes off the wire)
@@ -352,11 +384,12 @@ with its loop's second pass at 8/8 hits), and both end in
 `SPI CPU TEST SUMMARY: 21/21 passed` and
 `TIMER TEST SUMMARY: 33/33 passed` and
 `TIMER CPU TEST SUMMARY: 14/14 passed` and
-`GPIO TEST SUMMARY: 34/34 passed` and
+`GPIO TEST SUMMARY: 48/48 passed` and
 `GPIO CPU TEST SUMMARY: 16/16 passed` and
 `IRQ CTRL TEST SUMMARY: 50/50 passed` and
 `IRQ CPU TEST SUMMARY: 18/18 passed` and
-`IRQ SRC CPU TEST SUMMARY: 18/18 passed`, all ending in
+`IRQ SRC CPU TEST SUMMARY: 18/18 passed` and
+`GPIO IRQ CPU TEST SUMMARY: 17/17 passed`, all ending in
 `ALL TESTS PASSED`. The demo's 57 bytes on the wire are
 
 ```
