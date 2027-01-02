@@ -29,6 +29,13 @@
 //          (custom-0 opcode 0x0B, funct3 000, funct7 0000000; is_mmat = 1.
 //           The MEM stage launches the accelerator and writes the launch
 //           status back to rd; the ALU result is meaningless for it.)
+//   CSR    |  1   |  0   |  0   |  0   |  0   |  00     |  0   |  0   |  00   | 000
+//          (SYSTEM opcode 0x73, funct3 001/010/011 = csrrw/csrrs/csrrc;
+//           is_csr = 1. The pipelined CPU executes it in MEM against
+//           rtl/csr.v and writes the old CSR value to rd; result_src
+//           is unused for it. funct3 000 (ecall/ebreak/mret) and the
+//           immediate forms 101/110/111 stay NOPs here — mret is
+//           decoded by exact encoding in the pipelined top, Day 20.)
 //
 //   result_src: 00 = ALU result, 01 = data-memory read data,
 //               10 = PC+4 (JAL/JALR return address), 11 = immediate (LUI).
@@ -73,6 +80,14 @@ module control_unit (
     output reg  [1:0] alu_op,    // to the ALU decoder (see table above)
     output reg  [2:0] imm_src,   // to the immediate generator
     output reg  [3:0] alu_ctrl,  // to the ALU (Harris & Harris encoding)
+    output reg        is_csr,    // 1 = csrrw/csrrs/csrrc (Day 20); the
+                                 // pipelined CPU executes it in MEM.
+                                 // The single-cycle CPU leaves it
+                                 // unconnected, so a CSR instruction
+                                 // there only writes the ALU result
+                                 // to rd — prog_trap is pipelined-only,
+                                 // never run differentially, exactly
+                                 // like mmat below.
     output reg        is_mmat    // 1 = custom matmul launch instruction
                                  // (custom-0 opcode 0x0B); the pipelined
                                  // CPU uses it in MEM. The single-cycle
@@ -97,6 +112,7 @@ module control_unit (
     localparam OP_LUI   = 7'b0110111;
     localparam OP_AUIPC = 7'b0010111;
     localparam OP_CUSTOM0 = 7'b0001011; // mmat: funct3 000, funct7 0000000
+    localparam OP_SYSTEM  = 7'b1110011; // CSR access / ecall / ebreak / mret
 
     // ALU control codes — must match rtl/alu.v.
     localparam ALU_ADD  = 4'b0000;
@@ -124,6 +140,7 @@ module control_unit (
         alu_op     = 2'b00;
         imm_src    = 3'b000;
         is_mmat    = 1'b0;
+        is_csr     = 1'b0;
 
         case (opcode)
             OP_RTYPE: begin
@@ -192,6 +209,17 @@ module control_unit (
                 if (funct3 == 3'b000 && funct7 == 7'b0000000) begin
                     reg_write = 1'b1; // rd gets the launch status
                     is_mmat   = 1'b1;
+                end
+            end
+            OP_SYSTEM: begin
+                // csrrw/csrrs/csrrc only. funct3 000 (ecall, ebreak,
+                // mret) and the immediate forms fall through as
+                // NOPs in this decoder; the pipelined top decodes
+                // mret by its exact encoding (0x30200073).
+                if (funct3 == 3'b001 || funct3 == 3'b010 ||
+                    funct3 == 3'b011) begin
+                    reg_write = 1'b1; // rd gets the old CSR value
+                    is_csr    = 1'b1;
                 end
             end
             default: begin

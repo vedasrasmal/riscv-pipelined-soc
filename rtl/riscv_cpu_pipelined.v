@@ -53,10 +53,23 @@
 //         added the same day). Day 19 claims source 3 for GPIO
 //         rising edges (per-pin IRQ_EN/IRQ_STATUS in the GPIO
 //         window, edge latched at the device, cleared there
-//         write-1-to-clear); sources 4-7 stay tied low. The CPU
-//         does not take the irq yet
-//         (no trap entry/CSR state) -- software claims through the
-//         controller, and the pin is observed, not taken.
+//         write-1-to-clear); sources 4-7 stay tied low.
+//         Day 20 takes the irq: rtl/csr.v holds mstatus (MIE/MPIE),
+//         mtvec (direct mode), mepc and mcause; csrrw/csrrs/csrrc
+//         execute in MEM and write the old value to rd; when irq is
+//         high and MIE is set, the instructions in EX/ID/IF are
+//         killed, mepc takes the oldest killed PC (valid bits on
+//         IF/ID and ID/EX tell a real instruction from a bubble),
+//         mcause takes 0x8000000B, MIE clears into MPIE, and the PC
+//         redirects to mtvec. MEM/WB always complete, so the trap
+//         is precise. mret resolves in EX, redirects to mepc and
+//         restores MIE from MPIE. The trap is deferred one cycle
+//         while a CSR instruction is in MEM (so its write lands
+//         first) and while the pipe is wide-stalled (the level irq
+//         from the controller stays up, so nothing is lost).
+//         Software still claims through the controller and clears
+//         at the device inside the handler -- Day 20 changes who
+//         calls the driver, not the drain contract.
 //         Every peripheral window bypasses
 //         the D-cache and data_mem for the same staleness reason
 //         as the accelerator: STATUS must never be cached.
@@ -181,7 +194,16 @@ module riscv_cpu_pipelined #(
     wire        id_jal;       // JAL in ID (resolved in ID)
     wire [31:0] ex_target;    // branch / JALR target from EX
     wire [31:0] jal_target;   // JAL target from ID
-    wire        flush_if_id = ex_taken || id_jal;
+    // Trap entry / mret (Day 20), assigned below where the CSR
+    // state and the MEM stage are visible. trap_take kills the
+    // EX/ID/IF instructions and redirects to mtvec; mret_take
+    // (mret in EX) kills ID/IF and redirects to mepc. Both outrank
+    // a branch/JAL redirect in the same cycle: the branch or JAL
+    // is itself killed and re-executes after the return.
+    wire        trap_take;
+    wire        mret_take;
+    wire [31:0] csr_mtvec, csr_mepc_eff;
+    wire        flush_if_id = ex_taken || id_jal || trap_take || mret_take;
     // A stall bubbles ID/EX only while the ID instruction is being held
     // in ID (IF/ID stalling). When IF/ID is flushing instead — a JAL in
     // ID, or a taken branch in EX — the ID instruction's fate is already
@@ -199,8 +221,11 @@ module riscv_cpu_pipelined #(
     // ID/EX flush is gated off while wide_stall is high (see the
     // register below), so a load-use stall coinciding with a MEM miss
     // holds the EX instruction instead of flushing it away.
-    wire        flush_id_ex = ex_taken || (stall_front && !flush_if_id);
+    wire        flush_id_ex = ex_taken || trap_take || mret_take ||
+                              (stall_front && !flush_if_id);
     wire [31:0] pc_next = wide_stall ? pc :
+                          trap_take ? csr_mtvec :
+                          mret_take ? csr_mepc_eff :
                           ex_taken ? ex_target :
                           id_jal   ? jal_target :
                           stall_front ? pc :
@@ -208,12 +233,18 @@ module riscv_cpu_pipelined #(
 
     // ---- IF/ID register ----------------------------------------------------
     wire [31:0] id_instr, id_pc, id_pc_plus4;
+    wire        id_valid;
     if_id_reg u_if_id (
         .clk(clk), .rst(rst), .stall(stall),
         .flush(flush_if_id && !wide_stall), // a wide stall defers
         // the flush one cycle: IF/ID must hold the ID instruction while
         // the pipe is frozen (see the control-signals note above)
         .instr_in(if_instr), .pc_in(pc), .pc_plus4_in(pc_plus4),
+        // Every fetch presentation is a real instruction (on an
+        // I-cache miss the refill word is driven out the same cycle
+        // and IF/ID stalls, so the held value is still that word);
+        // valid only goes low when a flush makes a bubble.
+        .valid_in(1'b1), .valid_out(id_valid),
         .instr_out(id_instr), .pc_out(id_pc), .pc_plus4_out(id_pc_plus4)
     );
 
@@ -228,6 +259,11 @@ module riscv_cpu_pipelined #(
     wire        id_reg_write, id_mem_write, id_mem_read;
     wire        id_alu_src, id_alu_a_pc, id_branch, id_jump;
     wire        id_is_mmat;
+    wire        id_is_csr;
+    // mret is decoded by exact encoding here, not in control_unit:
+    // SYSTEM funct3 000 covers ecall/ebreak too, and only the full
+    // word 0x30200073 is mret.
+    wire        id_is_mret = (id_instr == 32'h30200073);
     wire [1:0]  id_result_src, id_alu_op;
     wire [2:0]  id_imm_src;
     wire [3:0]  id_alu_ctrl;
@@ -247,7 +283,8 @@ module riscv_cpu_pipelined #(
         .alu_op(id_alu_op),
         .imm_src(id_imm_src),
         .alu_ctrl(id_alu_ctrl),
-        .is_mmat(id_is_mmat)
+        .is_mmat(id_is_mmat),
+        .is_csr(id_is_csr)
     );
 
     wire [31:0] id_imm;
@@ -267,7 +304,9 @@ module riscv_cpu_pipelined #(
                        (id_opcode == 7'b0000011) || // load
                        (id_opcode == 7'b0100011) || // store
                        (id_opcode == 7'b1100011) || // branch
-                       (id_opcode == 7'b1100111);   // JALR
+                       (id_opcode == 7'b1100111) || // JALR
+                       (id_opcode == 7'b1110011);   // SYSTEM (CSR rs1;
+                       // mret's rs1 field is x0, so it never stalls)
     wire id_uses_rs2 = (id_opcode == 7'b0110011) || // R-type
                        (id_opcode == 7'b0100011) || // store
                        (id_opcode == 7'b1100011);   // branch
@@ -305,6 +344,8 @@ module riscv_cpu_pipelined #(
     wire        ex_reg_write, ex_mem_write, ex_mem_read;
     wire        ex_alu_src, ex_alu_a_pc, ex_branch, ex_jump;
     wire        ex_is_mmat;
+    wire        ex_is_csr, ex_is_mret, ex_valid;
+    wire [11:0] ex_csr_addr;
     wire [1:0]  ex_result_src;
     wire [3:0]  ex_alu_ctrl;
     wire [2:0]  ex_funct3;
@@ -324,6 +365,8 @@ module riscv_cpu_pipelined #(
         .result_src_in(id_result_src), .alu_ctrl_in(id_alu_ctrl),
         .funct3_in(id_funct3),
         .is_mmat_in(id_is_mmat),
+        .is_csr_in(id_is_csr), .is_mret_in(id_is_mret),
+        .csr_addr_in(id_instr[31:20]), .valid_in(id_valid),
         .read_data1_in(id_rd1), .read_data2_in(id_rd2),
         .imm_in(id_imm), .rs1_in(id_rs1), .rs2_in(id_rs2),
         .rd_in(id_rd), .pc_in(id_pc), .pc_plus4_in(id_pc_plus4),
@@ -333,6 +376,8 @@ module riscv_cpu_pipelined #(
         .jump_out(ex_jump), .result_src_out(ex_result_src),
         .alu_ctrl_out(ex_alu_ctrl), .funct3_out(ex_funct3),
         .is_mmat_out(ex_is_mmat),
+        .is_csr_out(ex_is_csr), .is_mret_out(ex_is_mret),
+        .csr_addr_out(ex_csr_addr), .valid_out(ex_valid),
         .read_data1_out(ex_rd1), .read_data2_out(ex_rd2),
         .imm_out(ex_imm), .rs1_out(ex_rs1), .rs2_out(ex_rs2),
         .rd_out(ex_rd), .pc_out(ex_pc), .pc_plus4_out(ex_pc_plus4)
@@ -353,6 +398,11 @@ module riscv_cpu_pipelined #(
     //      their write-back values, which are built from their outputs) -----
     wire        mem_reg_write, mem_mem_write, mem_mem_read;
     wire        mem_is_mmat;
+    wire        mem_is_csr;
+    wire [11:0] mem_csr_addr;
+    wire [31:0] mem_csr_wdata;
+    wire        mem_csr_rs1_zero;
+    wire [31:0] csr_rdata; // old CSR value, read in MEM (Day 20)
     wire [1:0]  mem_result_src;
     wire [31:0] mem_alu_result, mem_write_data, mem_pc_plus4, mem_imm;
     wire [2:0]  mem_funct3;
@@ -360,6 +410,8 @@ module riscv_cpu_pipelined #(
 
     wire [31:0] wb_read_data, wb_alu_result, wb_pc_plus4, wb_imm;
     wire        wb_is_mmat, wb_mmat_status;
+    wire        wb_is_csr;
+    wire [31:0] wb_csr_rdata;
     wire [1:0]  wb_result_src;
 
     // Write-back value of the instruction in MEM: for a load this is the
@@ -369,7 +421,8 @@ module riscv_cpu_pipelined #(
     // the mmat is stalled there, so the status must already be right
     // here (mmat_busy_seen is latched in MEM, below) — forwarding the
     // ALU result (always 0 for mmat) would hand a busy launch a 0.
-    wire [31:0] mem_wb_data = mem_is_mmat ? {31'b0, mmat_busy_seen} :
+    wire [31:0] mem_wb_data = mem_is_csr ? csr_rdata :
+                              mem_is_mmat ? {31'b0, mmat_busy_seen} :
                               (mem_result_src == 2'b01) ? dmem_read_data :
                               (mem_result_src == 2'b10) ? mem_pc_plus4 :
                               (mem_result_src == 2'b11) ? mem_imm :
@@ -377,7 +430,8 @@ module riscv_cpu_pipelined #(
     // Write-back value of the instruction in WB (the WB mux). An mmat
     // writes back its launch status, which rides MEM/WB as one bit —
     // it is not hidden in a result_src code.
-    assign wb_write_data = wb_is_mmat ? {31'b0, wb_mmat_status} :
+    assign wb_write_data = wb_is_csr ? wb_csr_rdata :
+                           wb_is_mmat ? {31'b0, wb_mmat_status} :
                            (wb_result_src == 2'b01) ? wb_read_data :
                            (wb_result_src == 2'b10) ? wb_pc_plus4 :
                            (wb_result_src == 2'b11) ? wb_imm :
@@ -452,18 +506,28 @@ module riscv_cpu_pipelined #(
 
     // ---- EX/MEM register ---------------------------------------------------
     ex_mem_reg u_ex_mem (
-        .clk(clk), .rst(rst), .stall(wide_stall), .flush(1'b0),
+        .clk(clk), .rst(rst), .stall(wide_stall), .flush(trap_take),
         // hold the missing load in MEM so it is re-presented next cycle;
-        // hold an mmat in MEM the same way while it waits for done
+        // hold an mmat in MEM the same way while it waits for done.
+        // Day 20: a trap kills the EX instruction before it reaches
+        // MEM, so it has no memory or CSR side effect and re-executes
+        // whole after mret (trap_take implies !wide_stall, so flush
+        // and stall never fight here).
         .reg_write_in(ex_reg_write), .mem_write_in(ex_mem_write),
         .mem_read_in(ex_mem_read), .result_src_in(ex_result_src),
         .is_mmat_in(ex_is_mmat),
+        .is_csr_in(ex_is_csr), .csr_addr_in(ex_csr_addr),
+        .csr_wdata_in(fwd_a_val), // forwarded rs1, like store data
+        .csr_rs1_zero_in(ex_rs1 == 5'd0),
         .alu_result_in(alu_result), .write_data_in(ex_store_data),
         .funct3_in(ex_funct3), .imm_in(ex_imm),
         .rd_in(ex_rd), .pc_plus4_in(ex_pc_plus4),
         .reg_write_out(mem_reg_write), .mem_write_out(mem_mem_write),
         .mem_read_out(mem_mem_read), .result_src_out(mem_result_src),
         .is_mmat_out(mem_is_mmat),
+        .is_csr_out(mem_is_csr), .csr_addr_out(mem_csr_addr),
+        .csr_wdata_out(mem_csr_wdata),
+        .csr_rs1_zero_out(mem_csr_rs1_zero),
         .alu_result_out(mem_alu_result), .write_data_out(mem_write_data),
         .funct3_out(mem_funct3), .imm_out(mem_imm),
         .rd_out(mem_rd), .pc_plus4_out(mem_pc_plus4)
@@ -669,9 +733,10 @@ module riscv_cpu_pipelined #(
     // No pipeline stall -- a
     // CLAIM load clears its pending bit on the edge ending its MEM
     // cycle, like every other peripheral access. The single irq pin
-    // leaves the SoC; the CPU does not take it yet (no trap entry or
-    // CSR state), so software claims through the controller and the
-    // pin is observed, not taken. Level semantics carry over: a
+    // leaves the SoC and, since Day 20, also feeds trap entry below:
+    // with mstatus.MIE set the CPU vectors to mtvec and the handler
+    // claims through the controller exactly as polling software did.
+    // Level semantics carry over: a
     // claimed timer interrupt whose match flag software has not
     // cleared re-latches into PENDING and is claimed again -- the
     // driver contract is claim, clear at the device, then continue.
@@ -686,6 +751,47 @@ module riscv_cpu_pipelined #(
         .read_data(irq_read_data),
         .irq_in({4'b0000, gpio_irq, spi_irq, uart_irq, timer_irq}),
         .irq(irq)
+    );
+
+    // ---- CSR state + trap entry / mret (Day 20) --------------------------
+    // The CSR instruction executes here in MEM (see rtl/csr.v for why
+    // MEM is the stage that makes back-to-back CSR ops and forwarding
+    // simple). Trap entry is decided here too, where every input is
+    // visible:
+    //   trap_take = irq && MIE, deferred while a CSR instruction is
+    //     in MEM (its write must land before the trap observes
+    //     mtvec/mstatus/mepc) and while wide-stalled (the MEM
+    //     instruction is being held; the controller's level irq
+    //     stays up, so the trap is delayed, never dropped).
+    //   trap_pc = the oldest killed instruction: EX if valid, else
+    //     ID if valid, else the fetch PC. MEM/WB complete, so the
+    //     handler returns to exactly the first instruction that did
+    //     not execute.
+    //   mret_take = mret in EX, gated off by a same-cycle trap (the
+    //     mret is killed and re-executes after the nested return)
+    //     and by wide_stall (the mret is held in EX and re-fires;
+    //     without the gate the mstatus transform would repeat).
+    wire csr_mie;
+    wire [31:0] trap_pc = ex_valid ? ex_pc :
+                          id_valid ? id_pc : pc;
+    assign trap_take = irq && csr_mie && !wide_stall && !mem_is_csr;
+    assign mret_take = ex_is_mret && !trap_take && !wide_stall;
+
+    csr u_csr (
+        .clk(clk),
+        .rst(rst),
+        .csr_en(mem_is_csr),
+        .csr_addr(mem_csr_addr),
+        .csr_funct3(mem_funct3),
+        .csr_rs1_data(mem_csr_wdata),
+        .csr_rs1_zero(mem_csr_rs1_zero),
+        .csr_rdata(csr_rdata),
+        .trap_take(trap_take),
+        .trap_pc(trap_pc),
+        .mret_take(mret_take),
+        .mtvec_out(csr_mtvec),
+        .mepc_eff(csr_mepc_eff),
+        .mie(csr_mie)
     );
 
     // Loads from a peripheral window read that device, not the
@@ -728,12 +834,14 @@ module riscv_cpu_pipelined #(
         .reg_write_in(mem_reg_write), .result_src_in(mem_result_src),
         .is_mmat_in(mem_is_mmat),
         .mmat_status_in(mmat_busy_seen),
+        .is_csr_in(mem_is_csr), .csr_rdata_in(csr_rdata),
         .read_data_in(dmem_read_data), .alu_result_in(mem_alu_result),
         .imm_in(mem_imm), .rd_in(mem_rd), .pc_plus4_in(mem_pc_plus4),
         .reg_write_out(mem_wb_reg_write_int),
         .result_src_out(wb_result_src),
         .is_mmat_out(wb_is_mmat),
         .mmat_status_out(wb_mmat_status),
+        .is_csr_out(wb_is_csr), .csr_rdata_out(wb_csr_rdata),
         .read_data_out(wb_read_data), .alu_result_out(wb_alu_result),
         .imm_out(wb_imm), .rd_out(mem_wb_rd_int),
         .pc_plus4_out(wb_pc_plus4)

@@ -14,6 +14,16 @@
 //   MEM/WB : loaded data + ALU result + destination + control + imm
 //            + is_mmat + mmat_status (the launch status MEM decided:
 //            0 = launched and completed, 1 = ignored, unit was busy)
+//            + is_csr + csr_rdata (Day 20: the old CSR value a
+//            csrrw/csrrs/csrrc read in MEM, on its way to rd)
+//
+// Day 20 also adds a valid bit to IF/ID and ID/EX: trap entry needs
+// the PC of the oldest instruction it kills, and a bubble's PC field
+// is 0, so without valid the top level cannot tell a real instruction
+// at address 0 from a bubble. EX/MEM and MEM/WB need no valid bit:
+// instructions there always complete, trap or not. The CSR fields
+// (is_csr / is_mret / csr_addr, then the forwarded operand) ride the
+// same path is_mmat took on Day 6.
 //
 // Every register has the same control discipline:
 //   rst   (synchronous, active high) : outputs return to the bubble value
@@ -43,16 +53,20 @@ module if_id_reg (
     input  wire [31:0] instr_in,  // fetched instruction
     input  wire [31:0] pc_in,     // PC of the fetched instruction
     input  wire [31:0] pc_plus4_in,
+    input  wire        valid_in,   // 1 = a real fetched instruction
+    output reg         valid_out,  // 0 = bubble (Day 20, trap entry)
     output reg  [31:0] instr_out,
     output reg  [31:0] pc_out,
     output reg  [31:0] pc_plus4_out
 );
     always @(posedge clk) begin
         if (rst || flush) begin
+            valid_out    <= 1'b0;
             instr_out    <= 32'h00000013; // NOP: ADDI x0, x0, 0
             pc_out       <= 32'd0;
             pc_plus4_out <= 32'd0;
         end else if (!stall) begin
+            valid_out    <= valid_in;
             instr_out    <= instr_in;
             pc_out       <= pc_in;
             pc_plus4_out <= pc_plus4_in;
@@ -80,6 +94,10 @@ module id_ex_reg (
     input  wire [2:0]  funct3_in, // carried to EX (branch compare) and
                                   // on to MEM (load/store size in data_mem)
     input  wire        is_mmat_in, // custom matmul launch (Day 6)
+    input  wire        is_csr_in,  // csrrw/csrrs/csrrc (Day 20)
+    input  wire        is_mret_in, // mret, decoded in ID (Day 20)
+    input  wire [11:0] csr_addr_in,// CSR address, instr[31:20]
+    input  wire        valid_in,   // 1 = real instruction, 0 = bubble
     // datapath values
     input  wire [31:0] read_data1_in,
     input  wire [31:0] read_data2_in,
@@ -100,6 +118,10 @@ module id_ex_reg (
     output reg  [3:0]  alu_ctrl_out,
     output reg  [2:0]  funct3_out,
     output reg         is_mmat_out,
+    output reg         is_csr_out,
+    output reg         is_mret_out,
+    output reg  [11:0] csr_addr_out,
+    output reg         valid_out,
     output reg  [31:0] read_data1_out,
     output reg  [31:0] read_data2_out,
     output reg  [31:0] imm_out,
@@ -122,6 +144,10 @@ module id_ex_reg (
             alu_ctrl_out   <= 4'b0000;
             funct3_out     <= 3'b000;
             is_mmat_out    <= 1'b0;
+            is_csr_out     <= 1'b0;
+            is_mret_out    <= 1'b0;
+            csr_addr_out   <= 12'd0;
+            valid_out      <= 1'b0;
             read_data1_out <= 32'd0;
             read_data2_out <= 32'd0;
             imm_out        <= 32'd0;
@@ -142,6 +168,10 @@ module id_ex_reg (
             alu_ctrl_out   <= alu_ctrl_in;
             funct3_out     <= funct3_in;
             is_mmat_out    <= is_mmat_in;
+            is_csr_out     <= is_csr_in;
+            is_mret_out    <= is_mret_in;
+            csr_addr_out   <= csr_addr_in;
+            valid_out      <= valid_in;
             read_data1_out <= read_data1_in;
             read_data2_out <= read_data2_in;
             imm_out        <= imm_in;
@@ -165,6 +195,10 @@ module ex_mem_reg (
     input  wire        mem_read_in,
     input  wire [1:0]  result_src_in,
     input  wire        is_mmat_in, // custom matmul launch (Day 6)
+    input  wire        is_csr_in,  // CSR access executes in MEM (Day 20)
+    input  wire [11:0] csr_addr_in,
+    input  wire [31:0] csr_wdata_in, // forwarded rs1 operand
+    input  wire        csr_rs1_zero_in, // rs1 = x0: rs/rc do not write
     input  wire [31:0] alu_result_in,
     input  wire [31:0] write_data_in, // store data (rs2 value)
     input  wire [2:0]  funct3_in,    // to MEM: load/store size in data_mem
@@ -176,6 +210,10 @@ module ex_mem_reg (
     output reg         mem_read_out,
     output reg  [1:0]  result_src_out,
     output reg         is_mmat_out,
+    output reg         is_csr_out,
+    output reg  [11:0] csr_addr_out,
+    output reg  [31:0] csr_wdata_out,
+    output reg         csr_rs1_zero_out,
     output reg  [31:0] alu_result_out,
     output reg  [31:0] write_data_out,
     output reg  [2:0]  funct3_out,
@@ -190,6 +228,10 @@ module ex_mem_reg (
             mem_read_out   <= 1'b0;
             result_src_out <= 2'b00;
             is_mmat_out    <= 1'b0;
+            is_csr_out     <= 1'b0;
+            csr_addr_out   <= 12'd0;
+            csr_wdata_out  <= 32'd0;
+            csr_rs1_zero_out <= 1'b0;
             alu_result_out <= 32'd0;
             write_data_out <= 32'd0;
             funct3_out     <= 3'b000;
@@ -202,6 +244,10 @@ module ex_mem_reg (
             mem_read_out   <= mem_read_in;
             result_src_out <= result_src_in;
             is_mmat_out    <= is_mmat_in;
+            is_csr_out     <= is_csr_in;
+            csr_addr_out   <= csr_addr_in;
+            csr_wdata_out  <= csr_wdata_in;
+            csr_rs1_zero_out <= csr_rs1_zero_in;
             alu_result_out <= alu_result_in;
             write_data_out <= write_data_in;
             funct3_out     <= funct3_in;
@@ -223,6 +269,8 @@ module mem_wb_reg (
     input  wire        is_mmat_in,    // custom matmul launch (Day 6)
     input  wire        mmat_status_in,// launch status from MEM:
                                       // 0 launched+done, 1 busy-ignored
+    input  wire        is_csr_in,    // CSR access (Day 20)
+    input  wire [31:0] csr_rdata_in, // old CSR value read in MEM
     input  wire [31:0] read_data_in,  // data loaded from memory
     input  wire [31:0] alu_result_in,
     input  wire [31:0] imm_in,        // LUI writes back the immediate
@@ -232,6 +280,8 @@ module mem_wb_reg (
     output reg  [1:0]  result_src_out,
     output reg         is_mmat_out,
     output reg         mmat_status_out,
+    output reg         is_csr_out,
+    output reg  [31:0] csr_rdata_out,
     output reg  [31:0] read_data_out,
     output reg  [31:0] alu_result_out,
     output reg  [31:0] imm_out,
@@ -244,6 +294,8 @@ module mem_wb_reg (
             result_src_out <= 2'b00;
             is_mmat_out    <= 1'b0;
             mmat_status_out <= 1'b0;
+            is_csr_out     <= 1'b0;
+            csr_rdata_out  <= 32'd0;
             read_data_out  <= 32'd0;
             alu_result_out <= 32'd0;
             imm_out        <= 32'd0;
@@ -254,6 +306,8 @@ module mem_wb_reg (
             result_src_out <= result_src_in;
             is_mmat_out    <= is_mmat_in;
             mmat_status_out <= mmat_status_in;
+            is_csr_out     <= is_csr_in;
+            csr_rdata_out  <= csr_rdata_in;
             read_data_out  <= read_data_in;
             alu_result_out <= alu_result_in;
             imm_out        <= imm_in;

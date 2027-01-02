@@ -17,6 +17,10 @@ Supported instructions (real RV32I only, no pseudos except `nop`):
   Custom: mmat rd, x0, x0 (custom-0 opcode 0x0B, funct3 000, funct7
           0000000 — launches the 4x4 matmul accelerator; rs1/rs2 are
           reserved and must be x0 in v1, enforced here)
+  System: csrrw/csrrs/csrrc rd, csr, rs1 (SYSTEM opcode 0x73; csr is
+          mstatus/mtvec/mepc/mcause or a 12-bit number — Day 20 trap
+          entry), mret (0x30200073). No csrr/csrw pseudos: a pure read
+          is csrrs rd, csr, x0, written out in full.
 Labels (`loop:`) may be used as branch/jump targets (relative offset);
 load/store/jalr immediates are numeric only. Registers are x0-x31
 (zero/ra/sp/gp/tp also accepted). Immediates are decimal, 0x hex, or
@@ -55,6 +59,10 @@ OP_JAL = 0b1101111
 OP_JALR = 0b1100111
 OP_LUI = 0b0110111
 OP_AUIPC = 0b0010111
+OP_SYSTEM = 0b1110011
+
+CSR_OPS = {"csrrw": 0b001, "csrrs": 0b010, "csrrc": 0b011}
+CSRS = {"mstatus": 0x300, "mtvec": 0x305, "mepc": 0x341, "mcause": 0x342}
 
 
 def reg(name):
@@ -119,6 +127,17 @@ def enc_j(imm21, rd, opcode):
     return (((imm21 >> 20) & 1) << 31) | (((imm21 >> 1) & 0x3FF) << 21) \
         | (((imm21 >> 11) & 1) << 20) | (((imm21 >> 12) & 0xFF) << 12) \
         | (rd << 7) | opcode
+
+
+def csr_addr(text):
+    text = text.strip().lower()
+    if text in CSRS:
+        return CSRS[text]
+    value = int(text, 16) if text.startswith("0x") else int(text, 10) \
+        if text.isdigit() else None
+    if value is None or not 0 <= value <= 0xFFF:
+        raise ValueError(f"bad CSR '{text}'")
+    return value
 
 
 def parse_mem(text):
@@ -231,6 +250,14 @@ def assemble(lines):
                     f"(got x{rs1}, x{rs2})")
             words.append((pc, enc_r(0, rs2, rs1, 0b000, rd, 0b0001011),
                           src))
+        elif op in CSR_OPS:
+            rd, csr, rs1 = reg(args[0]), csr_addr(args[1]), reg(args[2])
+            words.append((pc, enc_i(csr, rs1, CSR_OPS[op], rd, OP_SYSTEM),
+                          src))
+        elif op == "mret":
+            if args:
+                raise ValueError(f"pc 0x{pc:04x}: mret takes no operands")
+            words.append((pc, 0x30200073, src))
         else:
             raise ValueError(f"pc 0x{pc:04x}: unknown instruction '{op}'")
     return words, labels
