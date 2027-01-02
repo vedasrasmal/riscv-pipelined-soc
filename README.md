@@ -2,8 +2,9 @@
 
 A 5-stage pipelined RV32I system-on-chip in Verilog, with direct-mapped
 caches, a memory-mapped 4x4 matrix-multiply accelerator, UART/SPI/timer/GPIO
-peripherals, and an interrupt controller fed by the timer, UART, SPI
-and GPIO pin edges —
+peripherals, an interrupt controller fed by the timer, UART, SPI
+and GPIO pin edges, and machine-mode trap entry that takes the
+interrupt —
 built up from a verified
 single-cycle CPU.
 
@@ -29,6 +30,7 @@ the pipeline is built from.
 | 32-bit timer (count/compare, one-shot + auto-reload, maskable irq) | Done — standalone 33/33, COMPARE=10 fires in a measured 11 cycles, wired into MEM at 0x60000000 on Day 13, CPU test 14/14, see below |
 | 32-bit GPIO (direction, atomic set/clear/toggle, synchronised inputs, rising-edge interrupt) | Done — standalone 48/48, input latency measured at 2 cycles, wired into MEM at 0x70000000 on Day 15, CPU test 16/16; rising-edge IRQ_EN/IRQ_STATUS on Day 19, edge-to-irq measured at 3 cycles, CPU test 17/17, see below |
 | Interrupt controller (8 sources, latched pending, priority claim) | Done — standalone 50/50, latch latency measured at 1 cycle, wired into MEM at 0x90000000 on Day 17 (timer_irq on source 0), CPU test 18/18; UART tx_done on source 1 and SPI done on source 2 on Day 18, CPU test 18/18; GPIO rising edges on source 3 on Day 19, CPU test 17/17, see below |
+| Trap entry + CSRs (mstatus/mtvec/mepc/mcause, csrrw/s/c, mret) | Done — Day 20, CPU test 21/21, mepc measured at the wait-loop head, see below |
 
 Phase 3 (caches) is done — I-cache (Day 3) and D-cache (Day 4). Phase 4
 (accelerator) is done — the accelerator module (Day 5) and the custom
@@ -80,13 +82,22 @@ gates only the irq line, so edges can also be polled), holds the
 line until software clears the edge write-1-to-clear, and a CPU
 program claims the interrupt, clears the edge at the GPIO, and
 claims the re-latched controller bit before it drains.
-The CPU does not take `irq` yet (no trap entry or CSR state), so
-software claims through the controller and the pin is observed,
-not taken.
+Day 20 takes the interrupt: `rtl/csr.v` holds mstatus (MIE/MPIE
+only), mtvec (direct mode), mepc and mcause; csrrw/csrrs/csrrc
+execute in MEM and write the old value to rd; when `irq` is high
+and MIE is set, the EX/ID/IF instructions are killed, mepc takes
+the oldest killed PC, mcause takes 0x8000000B (machine external
+interrupt), MIE clears into MPIE, and the PC vectors to mtvec —
+MEM/WB always complete, so the trap is precise. `mret` resolves
+in EX, returns to mepc and restores MIE from MPIE. The handler
+still claims through the controller and clears at the device:
+Day 20 changes who calls the driver, not the drain contract.
 
 ## What is in this repo
 
-- `rtl/` — Verilog sources. `irq_ctrl.v` is the Day 16 work
+- `rtl/` — Verilog sources. `csr.v` is the Day 20 work
+  (mstatus/mtvec/mepc/mcause, trap entry state, mret restore),
+  executed from MEM by the pipelined top; `irq_ctrl.v` is the Day 16 work
   (8-source interrupt controller, PENDING 0x00 / ENABLE 0x04 /
   CLAIM 0x08 / CTRL 0x0C / STATUS 0x10), wired into MEM at
   0x90000000 on Day 17 with `timer_irq` on source 0 and the `irq`
@@ -126,7 +137,7 @@ not taken.
   in MEM, `prog_spi` for the SPI master in MEM, `prog_timer` for the
   timer in MEM, `prog_gpio` for the GPIO in MEM, `prog_irq`,
   `prog_irq_src` and `prog_gpio_irq` for the interrupt controller
-  in MEM, and `prog_demo`
+  in MEM, `prog_trap` for trap entry, and `prog_demo`
   for the end-to-end demo). Every check prints PASS
   or FAIL, and the run ends non-zero (`$fatal`) if anything fails.
   `tb/demo_e2e_tb.v` runs the Day 9 demo (`tb/prog_demo.asm`): the
@@ -225,6 +236,17 @@ not taken.
   edge was cleared, the pin never fell); the testbench checks the
   SoC `irq` pin rose and fell again, plus D-cache counters (0 hits
   / 0 misses) proving every peripheral load bypassed the cache.
+  `tb/trap_cpu_tb.v` tests Day 20 trap entry wired into the CPU
+  (`tb/prog_trap.asm`): the program programs mtvec to its handler,
+  lets the timer match raise `irq` while MIE = 0 and polls STATUS
+  to prove no trap is taken, sets MIE with csrrs, and spins in a
+  wait loop; the handler claims source 0, clears the timer match,
+  claims the re-latched line, and mrets back into the loop, which
+  then exits and reads mcause = 0x8000000B, mepc inside the wait
+  loop (measured at its head, 0x54), mstatus = 0x88 after mret,
+  then clears MIE with csrrc and reads an unknown CSR as 0; the
+  testbench checks the SoC `irq` pin rose and fell again, plus
+  D-cache counters (0 hits / 0 misses).
   `tb/spi_master_tb.v` tests the SPI master on its own against a
   behavioural mode-0 slave that changes miso on falling sclk and
   captures mosi on rising sclk: full-duplex exchanges (0xA5/0x3C,
@@ -360,6 +382,11 @@ vvp sim/irq_src_cpu_tb.vvp
 iverilog -o sim/gpio_irq_cpu_tb.vvp rtl/*.v tb/gpio_irq_cpu_tb.v
 vvp sim/gpio_irq_cpu_tb.vvp
 
+# Trap entry (pipelined CPU: mtvec handler, irq held off by MIE=0,
+# csrrs sets MIE, handler claims/drains, mret, mcause/mepc readback)
+iverilog -o sim/trap_cpu_tb.vvp rtl/*.v tb/trap_cpu_tb.v
+vvp sim/trap_cpu_tb.vvp
+
 # End-to-end demo (pipelined CPU: stage A/B, mmat, print C in decimal
 # over the UART; testbench recomputes C and the expected byte stream
 # itself and compares all 57 bytes off the wire)
@@ -389,7 +416,8 @@ with its loop's second pass at 8/8 hits), and both end in
 `IRQ CTRL TEST SUMMARY: 50/50 passed` and
 `IRQ CPU TEST SUMMARY: 18/18 passed` and
 `IRQ SRC CPU TEST SUMMARY: 18/18 passed` and
-`GPIO IRQ CPU TEST SUMMARY: 17/17 passed`, all ending in
+`GPIO IRQ CPU TEST SUMMARY: 17/17 passed` and
+`TRAP CPU TEST SUMMARY: 21/21 passed`, all ending in
 `ALL TESTS PASSED`. The demo's 57 bytes on the wire are
 
 ```

@@ -3,6 +3,82 @@
 Every non-obvious choice in this build, with its reasoning, so a reader
 sees thinking, not copying. Newest entries first.
 
+## Day 20 — trap entry for irq (2 Jan 2027)
+
+- **The CPU finally takes the interrupt.** Days 16-19 claimed
+  sources 0-3 while software polled and claimed; Day 20 adds the
+  smallest honest trap path: `rtl/csr.v` with mstatus, mtvec,
+  mepc and mcause, csrrw/csrrs/csrrc, trap entry on `irq`, and
+  `mret`. Only MIE (bit 3) and MPIE (bit 7) of mstatus exist —
+  one privilege mode means no MPP to store. mtvec is direct mode
+  only (low two bits masked on write, so a vectored base cannot
+  be programmed by accident), mepc's low two bits are masked
+  (IALIGN = 32), and mcause is written by hardware as
+  0x8000000B: interrupt, cause 11, machine external — the `irq`
+  pin is the aggregated external line, the role a PLIC output
+  plays. The immediate CSR forms and ecall/ebreak stay NOPs, a
+  named scope cut; unknown CSR addresses read 0 and ignore
+  writes, stated in the module header rather than silent.
+- **CSR instructions execute in MEM, like mmat and the
+  peripherals.** That one choice removes every new hazard: the
+  rs1 operand arrives already forwarded (EX forwarding for
+  producers 1-2 ahead, WB->ID for 3), the old value is read
+  combinationally in MEM and rides MEM/WB to rd, back-to-back
+  CSR ops see each other's writes because the older has left MEM
+  before the younger enters it, and a consumer one behind
+  forwards the read value from MEM. No stall is added anywhere.
+  The operand and address ride new pipeline-register fields on
+  the same path `is_mmat` took on Day 6; funct3 was already
+  carried to MEM. `mret` is decoded by exact encoding
+  (0x30200073) in the top level, since SYSTEM funct3 000 also
+  covers ecall/ebreak.
+- **The trap is precise at the EX boundary.** When `irq` is high
+  and MIE is set, EX/ID/IF are killed and MEM/WB complete, so
+  mepc is the oldest killed PC and the handler returns to
+  exactly the first instruction that did not execute. That needs
+  valid bits on IF/ID and ID/EX — a bubble's PC field is 0, and
+  without valid the top cannot tell a bubble from a real
+  instruction at address 0. A killed branch/JAL/CSR op has no
+  side effect (none has reached MEM) and re-executes whole
+  after `mret`; trap outranks their redirects in the same cycle.
+  Two deferrals, both lossless because the controller's `irq` is
+  a level: while a CSR instruction is in MEM (its write to
+  mtvec/mstatus/mepc must land before the trap observes it) and
+  while wide-stalled (a held load/mmat in MEM must not be
+  flushed). `mret` resolves in EX like a branch, is gated off by
+  a same-cycle trap and by wide_stall (else the mstatus
+  transform would repeat while held), and observes a same-cycle
+  MEM CSR write to mepc/mstatus through forwarding in csr.v —
+  `csrw mepc` immediately before `mret` needs no software nop.
+- **The drain contract is unchanged inside the handler.** Claim
+  at the controller, clear at the device, claim the re-latched
+  level line, then `mret` with MIE restored from MPIE. Day 20
+  changes who calls the driver, not how it drains; a handler
+  that returns with the source still high is simply trapped
+  again at the return instruction, which is correct.
+- **Verification: 21/21 on the new CPU testbench**
+  (`tb/trap_cpu_tb.v` running `tb/prog_trap.asm`, program
+  reached end in a measured 88 cycles): mtvec programmed and
+  read back (0x84), timer match raising `irq` behind MIE = 0
+  with the poll loop proving no trap was taken, csrrs setting
+  MIE, handler marker 99 over main's 7, CLAIM = 1, timer STATUS
+  = 1 in the handler, re-latch CLAIM = 1, PENDING drained,
+  mcause = 0x8000000B, mepc measured at 0x54 (the wait-loop
+  head — the trap deferred while csrrs was in MEM, then killed
+  the loop's first instruction, which re-executed after mret),
+  mstatus = 0x88 after mret, csrrc clearing MIE to 0x80, unknown
+  CSR reading 0, the SoC `irq` pin rose and fell, and D-cache
+  counters 0 hits / 0 misses. All older suites still pass:
+  pipeline regs 23/23, I-cache 139/139, D-cache 201/201, matmul
+  standalone 245/245, full CPU 1232/1232, mmat CPU 17/17, UART
+  TX standalone 69/69, UART CPU 13/13, SPI standalone 32/32, SPI
+  CPU 21/21, timer standalone 33/33, timer CPU 14/14, GPIO
+  standalone 48/48, GPIO CPU 16/16, irq standalone 50/50, irq
+  CPU 18/18, irq sources 18/18, GPIO irq 17/17, demo 68/68.
+  Next candidates: a second privilege mode is out of scope;
+  nearer wins are exception traps (illegal instruction, ecall)
+  on the same path, or claiming sources 4-7 as peripherals grow.
+
 ## Day 19 — GPIO rising-edge interrupt source (1 Jan 2027)
 
 - **Source 3 is claimed for GPIO pin edges, the next peripheral
